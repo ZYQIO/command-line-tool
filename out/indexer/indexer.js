@@ -1,0 +1,224 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.Indexer = void 0;
+const path = __importStar(require("path"));
+const fs = __importStar(require("fs"));
+const vectorStore_1 = require("./vectorStore");
+const fileWatcher_1 = require("./fileWatcher");
+/**
+ * 主索引器：负责构建和维护代码语义索引
+ */
+class Indexer {
+    constructor(workspaceRoot, embeddingService, outputChannel) {
+        this.workspaceRoot = workspaceRoot;
+        this.embeddingService = embeddingService;
+        this.outputChannel = outputChannel;
+        this.isIndexing = false;
+        this.chunkSize = 50; // 每个代码块的行数
+        this.chunkOverlap = 10; // 代码块之间的重叠行数
+        this.vectorStore = new vectorStore_1.FileVectorStore(workspaceRoot, embeddingService);
+        this.fileWatcher = new fileWatcher_1.FileWatcher(workspaceRoot);
+    }
+    /**
+     * 初始化索引器
+     */
+    async initialize() {
+        this.log('初始化索引器...');
+        // 开始监听文件变更
+        this.fileWatcher.start((uri) => this.onFileChanged(uri), (uri) => this.onFileDeleted(uri));
+        this.log('索引器初始化完成');
+    }
+    /**
+     * 构建初始索引
+     */
+    async buildIndex() {
+        if (this.isIndexing) {
+            this.log('索引构建已在进行中，跳过');
+            return;
+        }
+        this.isIndexing = true;
+        this.log('开始构建索引...');
+        try {
+            const files = await this.fileWatcher.getIndexableFiles();
+            this.log(`找到 ${files.length} 个文件需要索引`);
+            let indexedCount = 0;
+            for (const file of files) {
+                try {
+                    await this.indexFile(file);
+                    indexedCount++;
+                    if (indexedCount % 10 === 0) {
+                        this.log(`已索引 ${indexedCount}/${files.length} 个文件`);
+                    }
+                }
+                catch (error) {
+                    this.log(`索引文件失败 ${file}: ${error}`);
+                }
+            }
+            const stats = await this.vectorStore.getStats();
+            this.log(`索引构建完成: ${stats.totalChunks} 个代码块，${stats.totalFiles} 个文件`);
+        }
+        finally {
+            this.isIndexing = false;
+        }
+    }
+    /**
+     * 索引单个文件
+     */
+    async indexFile(filePath) {
+        try {
+            const content = fs.readFileSync(filePath, 'utf-8');
+            const language = this.detectLanguage(filePath);
+            const chunks = this.splitIntoChunks(content, filePath, language);
+            // 删除旧索引
+            await this.vectorStore.deleteFileChunks(filePath);
+            // 添加新索引
+            await this.vectorStore.addChunks(chunks);
+        }
+        catch (error) {
+            throw new Error(`索引文件失败: ${error}`);
+        }
+    }
+    /**
+     * 将文件内容分割成代码块
+     */
+    splitIntoChunks(content, filePath, language) {
+        const lines = content.split('\n');
+        const chunks = [];
+        for (let i = 0; i < lines.length; i += this.chunkSize - this.chunkOverlap) {
+            const endLine = Math.min(i + this.chunkSize, lines.length);
+            const chunkLines = lines.slice(i, endLine);
+            const chunkContent = chunkLines.join('\n');
+            // 跳过太短的块
+            if (chunkContent.trim().length < 20) {
+                continue;
+            }
+            const chunk = {
+                id: `${filePath}:${i}-${endLine}`,
+                file: filePath,
+                content: chunkContent,
+                startLine: i,
+                endLine: endLine - 1,
+                language,
+                timestamp: Date.now()
+            };
+            chunks.push(chunk);
+        }
+        return chunks;
+    }
+    /**
+     * 检测文件语言
+     */
+    detectLanguage(filePath) {
+        const ext = path.extname(filePath);
+        const langMap = {
+            '.ts': 'typescript',
+            '.tsx': 'typescriptreact',
+            '.js': 'javascript',
+            '.jsx': 'javascriptreact',
+            '.vue': 'vue'
+        };
+        return langMap[ext] || 'javascript';
+    }
+    /**
+     * 语义搜索
+     */
+    async search(query, topK = 5) {
+        try {
+            // 生成查询的嵌入向量
+            const queryEmbedding = await this.embeddingService.generateEmbedding(query);
+            // 搜索相似代码块
+            const results = await this.vectorStore.search(queryEmbedding, topK);
+            return results;
+        }
+        catch (error) {
+            this.log(`搜索失败: ${error}`);
+            return [];
+        }
+    }
+    /**
+     * 文件变更处理
+     */
+    async onFileChanged(uri) {
+        const filePath = uri.fsPath;
+        this.log(`文件变更: ${filePath}`);
+        // 延迟索引，避免频繁更新
+        setTimeout(async () => {
+            try {
+                await this.indexFile(filePath);
+            }
+            catch (error) {
+                this.log(`增量索引失败: ${error}`);
+            }
+        }, 1000);
+    }
+    /**
+     * 文件删除处理
+     */
+    async onFileDeleted(uri) {
+        const filePath = uri.fsPath;
+        this.log(`文件删除: ${filePath}`);
+        await this.vectorStore.deleteFileChunks(filePath);
+    }
+    /**
+     * 清空索引
+     */
+    async clearIndex() {
+        await this.vectorStore.clear();
+        this.log('索引已清空');
+    }
+    /**
+     * 获取索引统计
+     */
+    async getStats() {
+        return await this.vectorStore.getStats();
+    }
+    /**
+     * 销毁索引器
+     */
+    dispose() {
+        this.fileWatcher.stop();
+    }
+    log(message) {
+        if (this.outputChannel) {
+            this.outputChannel.appendLine(`[索引器] ${message}`);
+        }
+        else {
+            console.log(`[索引器] ${message}`);
+        }
+    }
+}
+exports.Indexer = Indexer;
+//# sourceMappingURL=indexer.js.map

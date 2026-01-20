@@ -1,20 +1,25 @@
 import * as vscode from 'vscode';
 import { OllamaClient } from './ollamaClient';
+import { ContextBuilder } from './contextBuilder';
+import { PostProcessor } from './postProcessor';
+import { CompletionProvider } from './completionProvider';
+import { EmbeddingService } from './indexer/embeddingService';
+import { Indexer } from './indexer/indexer';
 
-export function activate(context: vscode.ExtensionContext) {
-  // 使用 console.log 确保能看到日志（在开发者工具中）
-  console.log('[Local DeepSeek Coder] 扩展激活函数被调用');
-  console.error('[Local DeepSeek Coder] 这是错误日志测试 - 如果看到这条说明扩展已激活');
-  
+let statusBarItem: vscode.StatusBarItem;
+let indexer: Indexer | null = null;
+
+export async function activate(context: vscode.ExtensionContext) {
   const output = vscode.window.createOutputChannel('Local DeepSeek Coder');
   context.subscriptions.push(output);
-  
-  // 立即显示输出通道
-  output.show(true);
+
   output.appendLine('[激活] Local DeepSeek Coder 扩展已激活');
   output.appendLine(`[激活] VS Code 版本: ${vscode.version}`);
-  output.appendLine(`[激活] 工作区: ${vscode.workspace.workspaceFolders?.map(f => f.uri.fsPath).join(', ') || '无'}`);
   
+  const workspaceFolders = vscode.workspace.workspaceFolders;
+  const workspaceRoot = workspaceFolders?.[0]?.uri.fsPath;
+  output.appendLine(`[激活] 工作区: ${workspaceRoot || '无'}`);
+
   // 检查 inline suggest 设置
   const inlineSuggestEnabled = vscode.workspace.getConfiguration('editor').get<boolean>('inlineSuggest.enabled', true);
   output.appendLine(`[设置检查] editor.inlineSuggest.enabled = ${inlineSuggestEnabled}`);
@@ -22,138 +27,60 @@ export function activate(context: vscode.ExtensionContext) {
     output.appendLine('[警告] inline suggest 功能未启用！请在设置中启用 editor.inlineSuggest.enabled');
     vscode.window.showWarningMessage('Local DeepSeek Coder: 请启用 editor.inlineSuggest.enabled 设置');
   }
+
+  // 初始化配置
+  const cfg = vscode.workspace.getConfiguration('localDeepseekCoder');
+  const endpoint = cfg.get<string>('ollamaEndpoint', 'http://127.0.0.1:11434');
+  const model = cfg.get<string>('model', 'deepseek-coder:6.7b-instruct');
+  const maxConcurrent = cfg.get<number>('maxConcurrent', 1);
+  const enableIndex = cfg.get<boolean>('enableIndex', false);
+
+  // 初始化客户端
+  const client = new OllamaClient(endpoint, maxConcurrent);
   
-  output.appendLine('[激活] 如果看到这条消息，说明扩展已成功激活！');
+  // 初始化组件
+  const contextBuilder = new ContextBuilder();
+  const postProcessor = new PostProcessor();
+  const completionProvider = new CompletionProvider(client, contextBuilder, postProcessor, output);
 
-  // 提取补全逻辑到共享函数，供 inline 和命令式补全复用
-  async function generateCompletion(
-    document: vscode.TextDocument,
-    position: vscode.Position,
-    cancellationToken?: vscode.CancellationToken
-  ): Promise<string | null> {
-    const cfg = vscode.workspace.getConfiguration('localDeepseekCoder');
-    const endpoint = cfg.get<string>('ollamaEndpoint', 'http://127.0.0.1:11434');
-    const model = cfg.get<string>('model', 'deepseek-coder:6.7b-instruct');
-    const maxTokens = cfg.get<number>('maxTokens', 160);
-    const timeoutMs = cfg.get<number>('timeoutMs', 15000);
-
-    const client = new OllamaClient(endpoint);
-
-    // 只取光标前最多 50 行，光标后最多 10 行
-    const startLine = Math.max(0, position.line - 50);
-    const endLine = Math.min(document.lineCount - 1, position.line + 10);
-    const beforeRange = new vscode.Range(new vscode.Position(startLine, 0), position);
-    const afterRange = new vscode.Range(position, new vscode.Position(endLine, document.lineAt(endLine).text.length));
-
-    const prefix = document.getText(beforeRange);
-    const suffix = document.getText(afterRange);
-
-    const language = document.languageId;
-    const isFrontendTsLike =
-      language === 'typescript' ||
-      language === 'typescriptreact' ||
-      language === 'javascript' ||
-      language === 'javascriptreact' ||
-      language === 'vue';
-    const languageHint = isFrontendTsLike ? 'TypeScript/Vue frontend' : language;
-
-    const promptLines = [
-      'You are a TypeScript/Vue CODE COMPLETION engine.',
-      'Output ONLY code tokens to insert at the cursor.',
-      'Hard rules:',
-      '1) Code only, no explanation.',
-      '2) No markdown, no comments.',
-      '3) Keep it short and syntactically correct.',
-      '',
-      `Language: ${languageHint}`,
-      'User code before cursor:',
-      prefix.slice(-400),
-      '',
-      'User code after cursor:',
-      suffix.slice(0, 120),
-      '',
-      'Completion (code only):'
-    ];
-
-    const prompt = promptLines.join('\n');
-
+  // 初始化索引器（如果启用）
+  if (enableIndex && workspaceRoot) {
     try {
-      const text = await client.generateText({
-        request: {
-          model,
-          prompt,
-          options: {
-            num_predict: Math.min(maxTokens, 160),
-            temperature: 0.1,
-            top_p: 0.9,
-            stop: ['\n\n']
-          }
-        },
-        timeoutMs,
-        cancellationToken
+      const embeddingService = new EmbeddingService(client);
+      indexer = new Indexer(workspaceRoot, embeddingService, output);
+      await indexer.initialize();
+      
+      // 将索引器连接到上下文构建器
+      contextBuilder.setIndexer({
+        search: (query: string, topK: number) => indexer!.search(query, topK)
       });
 
-      // 后处理：过滤掉解释性文本，只保留代码
-      let insertText = text.replace(/\r\n/g, '\n').trim();
-      
-      const codeBlockMatch = insertText.match(/```(?:typescript|javascript|ts|js)?\s*\n([\s\S]*?)```/);
-      if (codeBlockMatch) {
-        insertText = codeBlockMatch[1].trim();
-      }
-      
-      insertText = insertText
-        .replace(/^Sure[, ]+here is[^\n]*\n?/i, '')
-        .replace(/^Here is[^\n]*\n?/i, '')
-        .replace(/^The (code|answer|solution) is[^\n]*\n?/i, '')
-        .replace(/^You can use[^\n]*\n?/i, '')
-        .replace(/^To complete[^\n]*\n?/i, '')
-        .trim();
-      
-      if (insertText.includes(' is ') || insertText.includes(' means ') || insertText.includes(' method ')) {
-        const lines = insertText.split('\n');
-        const codeLine = lines.find(line => {
-          const trimmed = line.trim();
-          return trimmed.length > 0 && 
-                 !trimmed.startsWith('The ') && 
-                 !trimmed.startsWith('This ') &&
-                 !trimmed.includes(' is ') &&
-                 (trimmed.includes('(') || trimmed.includes('[') || trimmed.includes('=>') || trimmed.endsWith(';'));
-        });
-        if (codeLine) {
-          insertText = codeLine.trim();
-        }
-      }
-      
-      const lines = insertText.split('\n').filter(l => l.trim().length > 0);
-      insertText = lines.slice(0, 3).join('\n').trim();
-      
-      if (!insertText.trim() && text.trim().length > 0) {
-        const originalLines = text.split('\n').filter(l => l.trim().length > 0);
-        const codeLine = originalLines.find(line => {
-          const trimmed = line.trim();
-          return trimmed.length > 0 && 
-                 (trimmed.includes('(') || trimmed.includes('[') || trimmed.includes('=>') || 
-                  trimmed.includes('.') || trimmed.endsWith(';') || trimmed.endsWith(')'));
-        });
-        if (codeLine) {
-          insertText = codeLine.trim();
-        } else if (originalLines.length > 0) {
-          insertText = originalLines[0].trim();
-        }
-      }
-      
-      return insertText.trim() || null;
-    } catch (e) {
-      if (e instanceof Error && (e.name === 'AbortError' || e.message.includes('aborted'))) {
-        return null; // 取消操作，静默返回
-      }
-      throw e;
+      // 后台构建索引
+      indexer.buildIndex().catch(err => {
+        output.appendLine(`[索引] 构建失败: ${err}`);
+      });
+
+      output.appendLine('[索引] 索引器已启用');
+    } catch (error) {
+      output.appendLine(`[索引] 初始化失败: ${error}`);
+      vscode.window.showErrorMessage(`索引器初始化失败: ${error}`);
     }
   }
 
-  // Debounce 机制：避免频繁请求
-  let lastRequestTime = 0;
-  const DEBOUNCE_MS = 300;
+  // 创建状态栏
+  statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  statusBarItem.command = 'localDeepseekCoder.showStatus';
+  updateStatusBar('ready', model);
+  statusBarItem.show();
+  context.subscriptions.push(statusBarItem);
+
+  // 注册 Inline Completion Provider
+  const selector: vscode.DocumentSelector = [
+    { language: 'javascript', scheme: 'file' },
+    { language: 'javascriptreact', scheme: 'file' },
+    { language: 'typescript', scheme: 'file' },
+    { language: 'typescriptreact', scheme: 'file' }
+  ];
 
   const provider: vscode.InlineCompletionItemProvider = {
     async provideInlineCompletionItems(
@@ -162,42 +89,33 @@ export function activate(context: vscode.ExtensionContext) {
       context: vscode.InlineCompletionContext,
       token: vscode.CancellationToken
     ): Promise<vscode.InlineCompletionList | undefined> {
-      // 优化1：如果补全列表已打开，让列表优先，不触发 inline
+      // 如果补全列表已打开，让列表优先
       if (context.selectedCompletionInfo) {
-        output.appendLine('[跳过] 补全列表已打开，让列表优先');
         return;
       }
 
-      // 优化2：只在自动触发时响应（手动触发留给命令式补全）
+      // 只在自动触发时响应
       if (context.triggerKind !== vscode.InlineCompletionTriggerKind.Automatic) {
         return;
       }
 
-      // 优化3：Debounce - 避免频繁请求
-      const now = Date.now();
-      if (now - lastRequestTime < DEBOUNCE_MS) {
-        return;
-      }
-      lastRequestTime = now;
-
-      const line = document.lineAt(position.line).text;
-      if (!line.trim()) {
+      // 检查是否应该触发
+      if (!completionProvider.shouldTrigger(document, position)) {
         return;
       }
 
-      // 优化4：仅在常见补全位置才触发
-      const currentLineText = document.lineAt(position.line).text;
-      const textBeforeCursor = currentLineText.slice(0, position.character);
-      const lastNonSpaceChar = textBeforeCursor.trimEnd().slice(-1);
-      const triggerChars = ['.', '(', '=', ',', ':', '>', '{', '['];
-      if (!triggerChars.includes(lastNonSpaceChar)) {
-        return;
-      }
+      completionProvider.recordRequest();
+      updateStatusBar('generating', model);
 
       output.appendLine(`[inline补全] 文件: ${document.fileName}, 位置: 行 ${position.line + 1}, 列 ${position.character}`);
 
       try {
-        const insertText = await generateCompletion(document, position, token);
+        const insertText = await completionProvider.generateCompletion(document, position, {
+          cancellationToken: token
+        });
+
+        updateStatusBar('ready', model);
+
         if (!insertText) {
           return;
         }
@@ -206,8 +124,9 @@ export function activate(context: vscode.ExtensionContext) {
         const completion = new vscode.InlineCompletionItem(insertText, range);
         return { items: [completion] };
       } catch (e) {
+        updateStatusBar('error', model);
         if (e instanceof Error && (e.name === 'AbortError' || e.message.includes('aborted'))) {
-          return; // 取消操作，静默返回
+          return;
         }
         const msg = e instanceof Error ? e.message : String(e);
         output.appendLine(`[inline补全错误] ${msg}`);
@@ -216,50 +135,69 @@ export function activate(context: vscode.ExtensionContext) {
     }
   };
 
-  const selector: vscode.DocumentSelector = [
-    { language: 'javascript', scheme: 'file' },
-    { language: 'javascriptreact', scheme: 'file' },
-    { language: 'typescript', scheme: 'file' },
-    { language: 'typescriptreact', scheme: 'file' }
-  ];
-
   const disposable = vscode.languages.registerInlineCompletionItemProvider(selector, provider);
   context.subscriptions.push(disposable);
   output.appendLine(`[注册] Inline Completion Provider 已注册`);
-  output.appendLine(`[注册] 支持的语言: javascript, javascriptreact, typescript, typescriptreact`);
 
-  // 添加测试命令
-  output.appendLine(`[注册] 正在注册命令...`);
+  // 注册命令
+  registerCommands(context, output, client, completionProvider, indexer);
+
+  // 监听配置变更
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('localDeepseekCoder')) {
+        const newCfg = vscode.workspace.getConfiguration('localDeepseekCoder');
+        const newMaxConcurrent = newCfg.get<number>('maxConcurrent', 1);
+        client.setMaxConcurrent(newMaxConcurrent);
+        output.appendLine(`[配置] 最大并发数已更新: ${newMaxConcurrent}`);
+      }
+    })
+  );
+}
+
+function updateStatusBar(status: 'ready' | 'generating' | 'error', model: string) {
+  const statusText = {
+    ready: '$(check)',
+    generating: '$(sync~spin)',
+    error: '$(error)'
+  }[status];
+
+  const modelName = model.split(':')[0];
+  statusBarItem.text = `${statusText} DeepSeek ${modelName}`;
+  statusBarItem.tooltip = `Local DeepSeek Coder - ${model}\n状态: ${status === 'ready' ? '就绪' : status === 'generating' ? '生成中' : '错误'}`;
+}
+
+function registerCommands(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  client: OllamaClient,
+  completionProvider: CompletionProvider,
+  indexer: Indexer | null
+) {
+  // 测试命令
   const testCommand = vscode.commands.registerCommand('localDeepseekCoder.test', () => {
     output.show();
     output.appendLine('[测试] 扩展已激活，输出通道正常');
     vscode.window.showInformationMessage('Local DeepSeek Coder 扩展已激活！请查看输出面板。');
   });
   context.subscriptions.push(testCommand);
-  output.appendLine(`[注册] 命令 'localDeepseekCoder.test' 已注册`);
 
-  // 添加测试命令 - 测试 ollama 连接和模型响应速度
+  // 测试 ollama 连接
   const testOllamaCommand = vscode.commands.registerCommand('localDeepseekCoder.testOllama', async () => {
-    // 使用已有的 output 通道
     output.show();
-    output.appendLine('[测试] ===== 命令被调用 =====');
-    output.appendLine('[测试] ===== 开始测试 ollama 连接和模型响应速度 =====');
+    output.appendLine('[测试] ===== 开始测试 ollama 连接 =====');
     
-    // 立即显示通知，确认命令被执行
     vscode.window.showInformationMessage('开始测试 ollama...', { modal: false });
     
     const cfg = vscode.workspace.getConfiguration('localDeepseekCoder');
     const endpoint = cfg.get<string>('ollamaEndpoint', 'http://127.0.0.1:11434');
-    const model = cfg.get<string>('model', 'deepseek-coder:6.7b');
+    const model = cfg.get<string>('model', 'deepseek-coder:6.7b-instruct');
     const timeoutMs = cfg.get<number>('timeoutMs', 8000);
     
     output.appendLine(`[测试] Endpoint: ${endpoint}`);
     output.appendLine(`[测试] Model: ${model}`);
-    output.appendLine(`[测试] Timeout: ${timeoutMs}ms`);
     
-    const client = new OllamaClient(endpoint);
-    
-    // 简单的测试 prompt
+    const testClient = new OllamaClient(endpoint);
     const testPrompt = `你是一个代码补全引擎。只输出代码，不要解释。
 语言：TypeScript
 光标前：const arr = [1, 2, 3];
@@ -269,9 +207,7 @@ const doubled = arr.
     
     try {
       const startTime = Date.now();
-      output.appendLine(`[测试] 开始请求，时间: ${new Date().toISOString()}`);
-      
-      const text = await client.generateText({
+      const text = await testClient.generateText({
         request: {
           model,
           prompt: testPrompt,
@@ -282,50 +218,26 @@ const doubled = arr.
             stop: ['```', '\n\n']
           }
         },
-        timeoutMs: timeoutMs * 2, // 测试时给双倍超时时间（约16秒）
+        timeoutMs: timeoutMs * 2,
         cancellationToken: undefined
       });
       
-      const endTime = Date.now();
-      const duration = endTime - startTime;
-      
-      output.appendLine(`[测试] ✅ 请求成功！`);
-      output.appendLine(`[测试] 响应时间: ${duration}ms (${(duration / 1000).toFixed(2)}秒)`);
+      const duration = Date.now() - startTime;
+      output.appendLine(`[测试] ✅ 请求成功！响应时间: ${duration}ms`);
       output.appendLine(`[测试] 响应内容: "${text}"`);
-      output.appendLine(`[测试] 响应长度: ${text.length} 字符`);
       
-      vscode.window.showInformationMessage(
-        `✅ ollama 测试成功！响应时间: ${duration}ms`,
-        '查看详情'
-      ).then(selection => {
-        if (selection === '查看详情') {
-          output.show();
-        }
-      });
-      
+      vscode.window.showInformationMessage(`✅ ollama 测试成功！响应时间: ${duration}ms`);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       output.appendLine(`[测试] ❌ 请求失败: ${msg}`);
-      if (e instanceof Error && e.stack) {
-        output.appendLine(`[测试] 堆栈: ${e.stack}`);
-      }
-      
-      vscode.window.showErrorMessage(
-        `❌ ollama 测试失败: ${msg}`,
-        '查看详情'
-      ).then(selection => {
-        if (selection === '查看详情') {
-          output.show();
-        }
-      });
+      vscode.window.showErrorMessage(`❌ ollama 测试失败: ${msg}`);
     }
     
     output.appendLine('[测试] ===== 测试结束 =====');
   });
   context.subscriptions.push(testOllamaCommand);
-  output.appendLine(`[注册] 命令 'localDeepseekCoder.testOllama' 已注册`);
 
-  // 添加命令式补全命令：强制应用 DeepSeek 补全（不依赖 inline 显示）
+  // 应用补全命令
   const applyCompletionCommand = vscode.commands.registerCommand('localDeepseekCoder.applyCompletion', async () => {
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
@@ -336,7 +248,6 @@ const doubled = arr.
     const document = editor.document;
     const position = editor.selection.active;
 
-    // 检查语言
     const language = document.languageId;
     if (!['javascript', 'javascriptreact', 'typescript', 'typescriptreact'].includes(language)) {
       vscode.window.showWarningMessage('当前文件类型不支持补全');
@@ -345,50 +256,110 @@ const doubled = arr.
 
     output.appendLine(`[命令补全] 开始应用补全，位置: 行 ${position.line + 1}, 列 ${position.character}`);
 
-    // 显示进度提示
-    const progressOptions: vscode.ProgressOptions = {
-      location: vscode.ProgressLocation.Notification,
-      title: 'DeepSeek 正在生成补全...',
-      cancellable: true
-    };
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: 'DeepSeek 正在生成补全...',
+        cancellable: true
+      },
+      async (progress, cancellationToken) => {
+        try {
+          progress.report({ increment: 0, message: '正在请求模型...' });
+          
+          const insertText = await completionProvider.generateCompletion(document, position, {
+            cancellationToken
+          });
+          
+          if (cancellationToken.isCancellationRequested) {
+            return;
+          }
 
-    await vscode.window.withProgress(progressOptions, async (progress, cancellationToken) => {
-      try {
-        progress.report({ increment: 0, message: '正在请求模型...' });
-        
-        const insertText = await generateCompletion(document, position, cancellationToken);
-        
-        if (cancellationToken.isCancellationRequested) {
-          return;
+          if (!insertText) {
+            vscode.window.showWarningMessage('未能生成补全内容');
+            return;
+          }
+
+          progress.report({ increment: 50, message: '正在应用补全...' });
+
+          await editor.edit(editBuilder => {
+            editBuilder.insert(position, insertText);
+          });
+
+          progress.report({ increment: 100 });
+          output.appendLine(`[命令补全] 成功应用补全: "${insertText}"`);
+          vscode.window.showInformationMessage(`✅ 已应用补全: ${insertText.substring(0, 30)}...`);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          output.appendLine(`[命令补全错误] ${msg}`);
+          vscode.window.showErrorMessage(`补全失败: ${msg}`);
         }
-
-        if (!insertText) {
-          vscode.window.showWarningMessage('未能生成补全内容');
-          return;
-        }
-
-        progress.report({ increment: 50, message: '正在应用补全...' });
-
-        // 直接插入补全内容
-        await editor.edit(editBuilder => {
-          editBuilder.insert(position, insertText);
-        });
-
-        progress.report({ increment: 100 });
-        output.appendLine(`[命令补全] 成功应用补全: "${insertText}"`);
-        vscode.window.showInformationMessage(`✅ 已应用补全: ${insertText.substring(0, 30)}...`);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        output.appendLine(`[命令补全错误] ${msg}`);
-        vscode.window.showErrorMessage(`补全失败: ${msg}`);
       }
-    });
+    );
   });
   context.subscriptions.push(applyCompletionCommand);
-  output.appendLine(`[注册] 命令 'localDeepseekCoder.applyCompletion' 已注册`);
+
+  // 显示状态命令
+  const showStatusCommand = vscode.commands.registerCommand('localDeepseekCoder.showStatus', () => {
+    const cfg = vscode.workspace.getConfiguration('localDeepseekCoder');
+    const model = cfg.get<string>('model', 'deepseek-coder:6.7b-instruct');
+    const endpoint = cfg.get<string>('ollamaEndpoint', 'http://127.0.0.1:11434');
+    const enableIndex = cfg.get<boolean>('enableIndex', false);
+
+    let message = `**Local DeepSeek Coder 状态**\n\n`;
+    message += `模型: ${model}\n`;
+    message += `端点: ${endpoint}\n`;
+    message += `索引: ${enableIndex ? '已启用' : '已禁用'}\n`;
+
+    if (indexer && enableIndex) {
+      indexer.getStats().then(stats => {
+        message += `索引统计: ${stats.totalChunks} 个代码块，${stats.totalFiles} 个文件\n`;
+        vscode.window.showInformationMessage(message);
+      }).catch(() => {
+        vscode.window.showInformationMessage(message);
+      });
+    } else {
+      vscode.window.showInformationMessage(message);
+    }
+  });
+  context.subscriptions.push(showStatusCommand);
+
+  // 重建索引命令
+  const rebuildIndexCommand = vscode.commands.registerCommand('localDeepseekCoder.rebuildIndex', async () => {
+    if (!indexer) {
+      vscode.window.showWarningMessage('索引器未启用，请在设置中启用 localDeepseekCoder.enableIndex');
+      return;
+    }
+
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: '正在重建索引...',
+        cancellable: false
+      },
+      async (progress) => {
+        try {
+          progress.report({ increment: 0, message: '清空旧索引...' });
+          await indexer!.clearIndex();
+          
+          progress.report({ increment: 50, message: '构建新索引...' });
+          await indexer!.buildIndex();
+          
+          const stats = await indexer!.getStats();
+          vscode.window.showInformationMessage(
+            `✅ 索引重建完成: ${stats.totalChunks} 个代码块，${stats.totalFiles} 个文件`
+          );
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          vscode.window.showErrorMessage(`索引重建失败: ${msg}`);
+        }
+      }
+    );
+  });
+  context.subscriptions.push(rebuildIndexCommand);
 }
 
 export function deactivate() {
-  // no-op
+  if (indexer) {
+    indexer.dispose();
+  }
 }
-

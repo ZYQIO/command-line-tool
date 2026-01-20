@@ -1,0 +1,223 @@
+import * as vscode from 'vscode';
+import * as path from 'path';
+import * as fs from 'fs';
+import { VectorStore, CodeChunk, SearchResult } from './types';
+import { EmbeddingService } from './embeddingService';
+import { FileVectorStore } from './vectorStore';
+import { FileWatcher } from './fileWatcher';
+
+/**
+ * 主索引器：负责构建和维护代码语义索引
+ */
+export class Indexer {
+  private vectorStore: VectorStore;
+  private fileWatcher: FileWatcher;
+  private isIndexing = false;
+  private readonly chunkSize = 50; // 每个代码块的行数
+  private readonly chunkOverlap = 10; // 代码块之间的重叠行数
+
+  constructor(
+    private workspaceRoot: string,
+    private embeddingService: EmbeddingService,
+    private outputChannel?: vscode.OutputChannel
+  ) {
+    this.vectorStore = new FileVectorStore(workspaceRoot, embeddingService);
+    this.fileWatcher = new FileWatcher(workspaceRoot);
+  }
+
+  /**
+   * 初始化索引器
+   */
+  async initialize() {
+    this.log('初始化索引器...');
+
+    // 开始监听文件变更
+    this.fileWatcher.start(
+      (uri) => this.onFileChanged(uri),
+      (uri) => this.onFileDeleted(uri)
+    );
+
+    this.log('索引器初始化完成');
+  }
+
+  /**
+   * 构建初始索引
+   */
+  async buildIndex(): Promise<void> {
+    if (this.isIndexing) {
+      this.log('索引构建已在进行中，跳过');
+      return;
+    }
+
+    this.isIndexing = true;
+    this.log('开始构建索引...');
+
+    try {
+      const files = await this.fileWatcher.getIndexableFiles();
+      this.log(`找到 ${files.length} 个文件需要索引`);
+
+      let indexedCount = 0;
+      for (const file of files) {
+        try {
+          await this.indexFile(file);
+          indexedCount++;
+          if (indexedCount % 10 === 0) {
+            this.log(`已索引 ${indexedCount}/${files.length} 个文件`);
+          }
+        } catch (error) {
+          this.log(`索引文件失败 ${file}: ${error}`);
+        }
+      }
+
+      const stats = await this.vectorStore.getStats();
+      this.log(`索引构建完成: ${stats.totalChunks} 个代码块，${stats.totalFiles} 个文件`);
+    } finally {
+      this.isIndexing = false;
+    }
+  }
+
+  /**
+   * 索引单个文件
+   */
+  private async indexFile(filePath: string): Promise<void> {
+    try {
+      const content = fs.readFileSync(filePath, 'utf-8');
+      const language = this.detectLanguage(filePath);
+      const chunks = this.splitIntoChunks(content, filePath, language);
+
+      // 删除旧索引
+      await this.vectorStore.deleteFileChunks(filePath);
+
+      // 添加新索引
+      await this.vectorStore.addChunks(chunks);
+    } catch (error) {
+      throw new Error(`索引文件失败: ${error}`);
+    }
+  }
+
+  /**
+   * 将文件内容分割成代码块
+   */
+  private splitIntoChunks(
+    content: string,
+    filePath: string,
+    language: string
+  ): CodeChunk[] {
+    const lines = content.split('\n');
+    const chunks: CodeChunk[] = [];
+
+    for (let i = 0; i < lines.length; i += this.chunkSize - this.chunkOverlap) {
+      const endLine = Math.min(i + this.chunkSize, lines.length);
+      const chunkLines = lines.slice(i, endLine);
+      const chunkContent = chunkLines.join('\n');
+
+      // 跳过太短的块
+      if (chunkContent.trim().length < 20) {
+        continue;
+      }
+
+      const chunk: CodeChunk = {
+        id: `${filePath}:${i}-${endLine}`,
+        file: filePath,
+        content: chunkContent,
+        startLine: i,
+        endLine: endLine - 1,
+        language,
+        timestamp: Date.now()
+      };
+
+      chunks.push(chunk);
+    }
+
+    return chunks;
+  }
+
+  /**
+   * 检测文件语言
+   */
+  private detectLanguage(filePath: string): string {
+    const ext = path.extname(filePath);
+    const langMap: Record<string, string> = {
+      '.ts': 'typescript',
+      '.tsx': 'typescriptreact',
+      '.js': 'javascript',
+      '.jsx': 'javascriptreact',
+      '.vue': 'vue'
+    };
+    return langMap[ext] || 'javascript';
+  }
+
+  /**
+   * 语义搜索
+   */
+  async search(query: string, topK: number = 5): Promise<SearchResult[]> {
+    try {
+      // 生成查询的嵌入向量
+      const queryEmbedding = await this.embeddingService.generateEmbedding(query);
+
+      // 搜索相似代码块
+      const results = await this.vectorStore.search(queryEmbedding, topK);
+
+      return results;
+    } catch (error) {
+      this.log(`搜索失败: ${error}`);
+      return [];
+    }
+  }
+
+  /**
+   * 文件变更处理
+   */
+  private async onFileChanged(uri: vscode.Uri) {
+    const filePath = uri.fsPath;
+    this.log(`文件变更: ${filePath}`);
+    
+    // 延迟索引，避免频繁更新
+    setTimeout(async () => {
+      try {
+        await this.indexFile(filePath);
+      } catch (error) {
+        this.log(`增量索引失败: ${error}`);
+      }
+    }, 1000);
+  }
+
+  /**
+   * 文件删除处理
+   */
+  private async onFileDeleted(uri: vscode.Uri) {
+    const filePath = uri.fsPath;
+    this.log(`文件删除: ${filePath}`);
+    await this.vectorStore.deleteFileChunks(filePath);
+  }
+
+  /**
+   * 清空索引
+   */
+  async clearIndex(): Promise<void> {
+    await this.vectorStore.clear();
+    this.log('索引已清空');
+  }
+
+  /**
+   * 获取索引统计
+   */
+  async getStats() {
+    return await this.vectorStore.getStats();
+  }
+
+  /**
+   * 销毁索引器
+   */
+  dispose() {
+    this.fileWatcher.stop();
+  }
+
+  private log(message: string) {
+    if (this.outputChannel) {
+      this.outputChannel.appendLine(`[索引器] ${message}`);
+    } else {
+      console.log(`[索引器] ${message}`);
+    }
+  }
+}
