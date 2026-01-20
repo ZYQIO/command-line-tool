@@ -53,6 +53,7 @@ class Indexer {
         this.chunkSize = 50; // 每个代码块的行数
         this.chunkOverlap = 10; // 代码块之间的重叠行数
         this.maxFileSize = 500 * 1024; // 默认跳过大于 500KB 的文件
+        this.jsonIndexFile = 'deepseek-index.json';
         this.fileWatcher = new fileWatcher_1.FileWatcher(workspaceRoot);
     }
     /**
@@ -64,6 +65,7 @@ class Indexer {
         try {
             this.vectorStore = await sqliteVectorStore_1.SqliteVectorStore.create(this.workspaceRoot, this.embeddingService);
             this.log('向量存储: SQLite(sql.js)');
+            await this.tryMigrateFromJson();
         }
         catch (e) {
             this.vectorStore = new vectorStore_1.FileVectorStore(this.workspaceRoot, this.embeddingService);
@@ -240,6 +242,35 @@ class Indexer {
         }
         else {
             console.log(`[索引器] ${message}`);
+        }
+    }
+    /**
+     * 如果 SQLite 存储为空且存在旧 JSON 索引，则尝试迁移
+     */
+    async tryMigrateFromJson() {
+        if (!(this.vectorStore instanceof sqliteVectorStore_1.SqliteVectorStore)) {
+            return;
+        }
+        const stats = await this.vectorStore.getStats();
+        if (stats.totalChunks > 0) {
+            return; // 已有数据，无需迁移
+        }
+        const jsonPath = path.join(this.workspaceRoot, '.vscode', this.jsonIndexFile);
+        if (!fs.existsSync(jsonPath)) {
+            return;
+        }
+        try {
+            const raw = fs.readFileSync(jsonPath, 'utf-8');
+            const chunks = JSON.parse(raw);
+            if (Array.isArray(chunks) && chunks.length > 0) {
+                this.log(`检测到旧 JSON 索引，开始迁移 ${chunks.length} 个代码块到 SQLite...`);
+                await this.vectorStore.addChunks(chunks);
+                const after = await this.vectorStore.getStats();
+                this.log(`迁移完成: ${after.totalChunks} 个代码块，${after.totalFiles} 个文件`);
+            }
+        }
+        catch (err) {
+            this.log(`迁移旧索引失败: ${err}`);
         }
     }
     /**
