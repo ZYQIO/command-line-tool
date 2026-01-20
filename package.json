@@ -38,6 +38,12 @@
         "command": "localDeepseekCoder.rebuildIndex",
         "title": "重建索引",
         "category": "Local DeepSeek Coder"
+      },
+      {
+        "command": "localDeepseekCoder.openSettingsPanel",
+        "title": "打开设置面板",
+        "category": "Local DeepSeek Coder",
+        "icon": "$(settings-gear)"
       }
     ],
     "configuration": {

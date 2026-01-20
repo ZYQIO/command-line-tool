@@ -5,6 +5,7 @@ import { PostProcessor } from './postProcessor';
 import { CompletionProvider } from './completionProvider';
 import { EmbeddingService } from './indexer/embeddingService';
 import { Indexer } from './indexer/indexer';
+import { SettingsPanel } from './settingsPanel';
 
 let statusBarItem: vscode.StatusBarItem;
 let indexer: Indexer | null = null;
@@ -12,6 +13,12 @@ let indexer: Indexer | null = null;
 export async function activate(context: vscode.ExtensionContext) {
   const output = vscode.window.createOutputChannel('Local DeepSeek Coder');
   context.subscriptions.push(output);
+
+  // 可选：自动展示输出通道，方便调试
+  const enableLogging = vscode.workspace.getConfiguration('localDeepseekCoder').get<boolean>('enableLogging', true);
+  if (enableLogging) {
+    output.show(true);
+  }
 
   output.appendLine('[激活] Local DeepSeek Coder 扩展已激活');
   output.appendLine(`[激活] VS Code 版本: ${vscode.version}`);
@@ -43,28 +50,61 @@ export async function activate(context: vscode.ExtensionContext) {
   const postProcessor = new PostProcessor();
   const completionProvider = new CompletionProvider(client, contextBuilder, postProcessor, output);
 
-  // 初始化索引器（如果启用）
-  if (enableIndex && workspaceRoot) {
-    try {
-      const embeddingService = new EmbeddingService(client);
-      indexer = new Indexer(workspaceRoot, embeddingService, output);
-      await indexer.initialize();
-      
-      // 将索引器连接到上下文构建器
-      contextBuilder.setIndexer({
-        search: (query: string, topK: number) => indexer!.search(query, topK)
-      });
+  async function refreshIndexer(reason: string) {
+    const newCfg = vscode.workspace.getConfiguration('localDeepseekCoder');
+    const enabled = newCfg.get<boolean>('enableIndex', false);
+    const embed = newCfg.get<string>('embedModel', 'nomic-embed-text');
 
-      // 后台构建索引
-      indexer.buildIndex().catch(err => {
-        output.appendLine(`[索引] 构建失败: ${err}`);
-      });
-
-      output.appendLine('[索引] 索引器已启用');
-    } catch (error) {
-      output.appendLine(`[索引] 初始化失败: ${error}`);
-      vscode.window.showErrorMessage(`索引器初始化失败: ${error}`);
+    if (!workspaceRoot) {
+      output.appendLine(`[索引] 跳过：无工作区（reason=${reason}）`);
+      return;
     }
+
+    // disable
+    if (!enabled) {
+      if (indexer) {
+        output.appendLine(`[索引] 关闭索引器（reason=${reason}）`);
+        indexer.dispose();
+        indexer = null;
+        SettingsPanel.updateIndexerForCurrent(undefined);
+      }
+      return;
+    }
+
+    // enable
+    if (!indexer) {
+      try {
+        output.appendLine(`[索引] 启用索引器（reason=${reason}，embedModel=${embed}）`);
+        const embeddingService = new EmbeddingService(client, embed);
+        indexer = new Indexer(workspaceRoot, embeddingService, output);
+        await indexer.initialize();
+
+        contextBuilder.setIndexer({
+          search: (query: string, topK: number) => indexer!.search(query, topK)
+        });
+
+        SettingsPanel.updateIndexerForCurrent(indexer);
+
+        // 后台构建索引
+        indexer.buildIndex().catch(err => {
+          output.appendLine(`[索引] 构建失败: ${err}`);
+        });
+
+        output.appendLine('[索引] 索引器已启用');
+      } catch (error) {
+        output.appendLine(`[索引] 初始化失败: ${error}`);
+        vscode.window.showErrorMessage(`索引器初始化失败: ${error}`);
+      }
+      return;
+    }
+
+    // embedModel 变更：当前简单实现不会热切换已创建的 embedding service
+    // 可通过“重建索引”或重载扩展来应用新模型
+  }
+
+  // 初始化索引器（如果启用）
+  if (enableIndex) {
+    await refreshIndexer('startup');
   }
 
   // 创建状态栏
@@ -140,7 +180,7 @@ export async function activate(context: vscode.ExtensionContext) {
   output.appendLine(`[注册] Inline Completion Provider 已注册`);
 
   // 注册命令
-  registerCommands(context, output, client, completionProvider, indexer);
+  registerCommands(context, output, client, completionProvider);
 
   // 监听配置变更
   context.subscriptions.push(
@@ -150,6 +190,10 @@ export async function activate(context: vscode.ExtensionContext) {
         const newMaxConcurrent = newCfg.get<number>('maxConcurrent', 1);
         client.setMaxConcurrent(newMaxConcurrent);
         output.appendLine(`[配置] 最大并发数已更新: ${newMaxConcurrent}`);
+
+        if (e.affectsConfiguration('localDeepseekCoder.enableIndex') || e.affectsConfiguration('localDeepseekCoder.embedModel')) {
+          refreshIndexer('configChanged').catch(err => output.appendLine(`[索引] refreshIndexer 失败: ${err}`));
+        }
       }
     })
   );
@@ -171,8 +215,7 @@ function registerCommands(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
   client: OllamaClient,
-  completionProvider: CompletionProvider,
-  indexer: Indexer | null
+  completionProvider: CompletionProvider
 ) {
   // 测试命令
   const testCommand = vscode.commands.registerCommand('localDeepseekCoder.test', () => {
@@ -356,6 +399,24 @@ const doubled = arr.
     );
   });
   context.subscriptions.push(rebuildIndexCommand);
+
+  // 打开设置面板命令
+  const openSettingsPanelCommand = vscode.commands.registerCommand('localDeepseekCoder.openSettingsPanel', () => {
+    try {
+      output.appendLine('[设置面板] 命令被调用');
+      SettingsPanel.createOrShow(context.extensionUri, indexer);
+      output.appendLine('[设置面板] 面板已创建');
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      output.appendLine(`[设置面板] 错误: ${msg}`);
+      if (error instanceof Error && error.stack) {
+        output.appendLine(`[设置面板] 堆栈: ${error.stack}`);
+      }
+      vscode.window.showErrorMessage(`打开设置面板失败: ${msg}`);
+    }
+  });
+  context.subscriptions.push(openSettingsPanelCommand);
+  output.appendLine(`[注册] 命令 'localDeepseekCoder.openSettingsPanel' 已注册`);
 }
 
 export function deactivate() {
