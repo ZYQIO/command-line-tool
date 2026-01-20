@@ -106,10 +106,17 @@ async function activate(context) {
                     search: (query, topK) => indexer.search(query, topK)
                 });
                 settingsPanel_1.SettingsPanel.updateIndexerForCurrent(indexer);
-                // 后台构建索引
-                indexer.buildIndex().catch(err => {
-                    output.appendLine(`[索引] 构建失败: ${err}`);
-                });
+                // 如果已有落盘索引，则跳过启动时全量重建（Ctrl+R 不再每次重建）
+                const stats = await indexer.getStats();
+                if (stats.totalChunks > 0) {
+                    output.appendLine(`[索引] 检测到已有索引：${stats.totalChunks} 个代码块，${stats.totalFiles} 个文件（跳过全量构建）`);
+                }
+                else {
+                    // 后台构建索引（首次启用或索引为空）
+                    indexer.buildIndex().catch(err => {
+                        output.appendLine(`[索引] 构建失败: ${err}`);
+                    });
+                }
                 output.appendLine('[索引] 索引器已启用');
             }
             catch (error) {
