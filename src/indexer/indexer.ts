@@ -6,12 +6,13 @@ import { VectorStore, CodeChunk, SearchResult } from './types';
 import { EmbeddingService } from './embeddingService';
 import { FileVectorStore } from './vectorStore';
 import { FileWatcher } from './fileWatcher';
+import { SqliteVectorStore } from './sqliteVectorStore';
 
 /**
  * 主索引器：负责构建和维护代码语义索引
  */
 export class Indexer {
-  private vectorStore: VectorStore;
+  private vectorStore!: VectorStore;
   private fileWatcher: FileWatcher;
   private isIndexing = false;
   private readonly chunkSize = 50; // 每个代码块的行数
@@ -23,7 +24,6 @@ export class Indexer {
     private embeddingService: EmbeddingService,
     private outputChannel?: vscode.OutputChannel
   ) {
-    this.vectorStore = new FileVectorStore(workspaceRoot, embeddingService);
     this.fileWatcher = new FileWatcher(workspaceRoot);
   }
 
@@ -32,6 +32,15 @@ export class Indexer {
    */
   async initialize() {
     this.log('初始化索引器...');
+
+    // 初始化向量存储（优先 SQLite，失败则回退 JSON）
+    try {
+      this.vectorStore = await SqliteVectorStore.create(this.workspaceRoot, this.embeddingService);
+      this.log('向量存储: SQLite(sql.js)');
+    } catch (e) {
+      this.vectorStore = new FileVectorStore(this.workspaceRoot, this.embeddingService);
+      this.log(`向量存储: JSON(回退) - ${(e instanceof Error ? e.message : String(e))}`);
+    }
 
     // 开始监听文件变更
     this.fileWatcher.start(

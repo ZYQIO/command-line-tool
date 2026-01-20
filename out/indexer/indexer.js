@@ -40,6 +40,7 @@ const fs = __importStar(require("fs"));
 const crypto = __importStar(require("crypto"));
 const vectorStore_1 = require("./vectorStore");
 const fileWatcher_1 = require("./fileWatcher");
+const sqliteVectorStore_1 = require("./sqliteVectorStore");
 /**
  * 主索引器：负责构建和维护代码语义索引
  */
@@ -52,7 +53,6 @@ class Indexer {
         this.chunkSize = 50; // 每个代码块的行数
         this.chunkOverlap = 10; // 代码块之间的重叠行数
         this.maxFileSize = 500 * 1024; // 默认跳过大于 500KB 的文件
-        this.vectorStore = new vectorStore_1.FileVectorStore(workspaceRoot, embeddingService);
         this.fileWatcher = new fileWatcher_1.FileWatcher(workspaceRoot);
     }
     /**
@@ -60,6 +60,15 @@ class Indexer {
      */
     async initialize() {
         this.log('初始化索引器...');
+        // 初始化向量存储（优先 SQLite，失败则回退 JSON）
+        try {
+            this.vectorStore = await sqliteVectorStore_1.SqliteVectorStore.create(this.workspaceRoot, this.embeddingService);
+            this.log('向量存储: SQLite(sql.js)');
+        }
+        catch (e) {
+            this.vectorStore = new vectorStore_1.FileVectorStore(this.workspaceRoot, this.embeddingService);
+            this.log(`向量存储: JSON(回退) - ${(e instanceof Error ? e.message : String(e))}`);
+        }
         // 开始监听文件变更
         this.fileWatcher.start((uri) => this.onFileChanged(uri), (uri) => this.onFileDeleted(uri));
         this.log('索引器初始化完成');
