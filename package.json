@@ -1,0 +1,85 @@
+{
+  "name": "local-deepseek-coder-completion",
+  "displayName": "Local DeepSeek Coder Completion",
+  "description": "使用本地 ollama DeepSeek-Coder-V2 (6.7B 量化) 提供 JS/TS 代码补全的 VS Code/Cursor 扩展。",
+  "version": "0.0.1",
+  "publisher": "your-name",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "*"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "localDeepseekCoder.test",
+        "title": "测试扩展状态"
+      },
+      {
+        "command": "localDeepseekCoder.testOllama",
+        "title": "测试 ollama 连接和模型响应速度"
+      },
+      {
+        "command": "localDeepseekCoder.applyCompletion",
+        "title": "应用 DeepSeek 代码补全",
+        "category": "Local DeepSeek Coder"
+      }
+    ],
+    "configuration": {
+      "type": "object",
+      "title": "Local DeepSeek Coder",
+      "properties": {
+        "localDeepseekCoder.ollamaEndpoint": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434",
+          "description": "ollama HTTP 服务地址。"
+        },
+        "localDeepseekCoder.model": {
+          "type": "string",
+          "default": "deepseek-coder:6.7b-instruct",
+          "description": "ollama 中的模型名称，例如 deepseek-coder:6.7b-instruct 或 deepseek-coder:latest。"
+        },
+        "localDeepseekCoder.maxTokens": {
+          "type": "number",
+          "default": 80,
+          "description": "每次补全的最大 token 数。建议设置为 80-100，太小可能导致补全不完整。"
+        },
+        "localDeepseekCoder.timeoutMs": {
+          "type": "number",
+          "default": 15000,
+          "description": "调用 ollama 的超时时间（毫秒）。建议设置为 15000（15秒）或更长。"
+        },
+        "localDeepseekCoder.enableIndex": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否启用项目级语义索引（后续实现）。"
+        }
+        }
+      }
+    },
+    "keybindings": [
+      {
+        "command": "localDeepseekCoder.applyCompletion",
+        "key": "ctrl+alt+\\",
+        "when": "editorTextFocus && !editorReadonly"
+      }
+    ],
+    "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "lint": "echo \"No lint configured\"",
+    "test": "echo \"No tests yet\""
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "typescript": "^5.4.0",
+    "vsce": "^2.15.0",
+    "@types/vscode": "^1.85.0"
+  }
+}
