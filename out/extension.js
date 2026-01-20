@@ -80,6 +80,7 @@ async function activate(context) {
     const contextBuilder = new contextBuilder_1.ContextBuilder();
     const postProcessor = new postProcessor_1.PostProcessor();
     const completionProvider = new completionProvider_1.CompletionProvider(client, contextBuilder, postProcessor, output);
+    context.subscriptions.push(contextBuilder);
     async function refreshIndexer(reason) {
         const newCfg = vscode.workspace.getConfiguration('localDeepseekCoder');
         const enabled = newCfg.get('enableIndex', false);

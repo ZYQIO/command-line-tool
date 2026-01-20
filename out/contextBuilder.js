@@ -43,7 +43,7 @@ class ContextBuilder {
         this.editHistory = [];
         this.maxEditHistory = 10;
         // 监听文档变更，记录编辑历史
-        vscode.workspace.onDidChangeTextDocument((e) => {
+        this.changeListener = vscode.workspace.onDidChangeTextDocument((e) => {
             if (e.contentChanges.length > 0) {
                 const change = e.contentChanges[0];
                 const edit = {
@@ -202,13 +202,15 @@ class ContextBuilder {
             return 'comment';
         }
         // 检查是否在字符串中
-        const singleQuotes = (textBeforeCursor.match(/'/g) || []).length;
-        const doubleQuotes = (textBeforeCursor.match(/"/g) || []).length;
-        const backticks = (textBeforeCursor.match(/`/g) || []).length;
-        // 简单判断：如果引号数量是奇数，可能在字符串中
-        if ((singleQuotes % 2 === 1 && !textBeforeCursor.includes("'")) ||
-            (doubleQuotes % 2 === 1 && !textBeforeCursor.includes('"')) ||
-            (backticks % 2 === 1 && !textBeforeCursor.includes('`'))) {
+        const countUnescaped = (text, quote) => {
+            const regex = new RegExp(`(?<!\\\\)${quote}`, 'g');
+            return (text.match(regex) || []).length;
+        };
+        const singleQuotes = countUnescaped(textBeforeCursor, '\'');
+        const doubleQuotes = countUnescaped(textBeforeCursor, '"');
+        const backticks = countUnescaped(textBeforeCursor, '`');
+        // 奇数个未闭合引号视为在字符串中
+        if (singleQuotes % 2 === 1 || doubleQuotes % 2 === 1 || backticks % 2 === 1) {
             return 'string';
         }
         return 'code';
@@ -218,6 +220,9 @@ class ContextBuilder {
      */
     clearEditHistory() {
         this.editHistory = [];
+    }
+    dispose() {
+        this.changeListener?.dispose();
     }
 }
 exports.ContextBuilder = ContextBuilder;

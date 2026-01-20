@@ -52,6 +52,7 @@ export async function activate(context: vscode.ExtensionContext) {
   const contextBuilder = new ContextBuilder();
   const postProcessor = new PostProcessor();
   const completionProvider = new CompletionProvider(client, contextBuilder, postProcessor, output);
+  context.subscriptions.push(contextBuilder);
 
   async function refreshIndexer(reason: string) {
     const newCfg = vscode.workspace.getConfiguration('localDeepseekCoder');

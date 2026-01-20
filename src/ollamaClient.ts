@@ -185,9 +185,15 @@ export class OllamaClient {
           buffer = lines.pop() || ''; // 保留最后一个不完整的行
 
           for (const line of lines) {
-            if (line.trim() === '') continue;
+            const trimmed = line.trim();
+            if (trimmed === '') continue;
+            const payload = trimmed.startsWith('data:') ? trimmed.slice('data:'.length).trim() : trimmed;
+            if (payload === '[DONE]') {
+              onChunk?.('', true);
+              return fullResponse;
+            }
             try {
-              const json = JSON.parse(line) as OllamaStreamChunk;
+              const json = JSON.parse(payload) as OllamaStreamChunk;
               if (json.response) {
                 fullResponse += json.response;
                 onChunk?.(json.response, json.done || false);
@@ -204,10 +210,17 @@ export class OllamaClient {
         // 处理剩余的 buffer
         if (buffer.trim()) {
           try {
-            const json = JSON.parse(buffer) as OllamaStreamChunk;
-            if (json.response) {
-              fullResponse += json.response;
-              onChunk?.(json.response, json.done || false);
+            const payload = buffer.trim().startsWith('data:')
+              ? buffer.trim().slice('data:'.length).trim()
+              : buffer.trim();
+            if (payload === '[DONE]') {
+              onChunk?.('', true);
+            } else {
+              const json = JSON.parse(payload) as OllamaStreamChunk;
+              if (json.response) {
+                fullResponse += json.response;
+                onChunk?.(json.response, json.done || false);
+              }
             }
           } catch (e) {
             // 忽略解析错误
