@@ -93,11 +93,17 @@ class SqliteVectorStore {
         endLine INTEGER NOT NULL,
         language TEXT NOT NULL,
         timestamp INTEGER NOT NULL,
-        embedding TEXT
+        embedding TEXT,
+        sig1 TEXT,
+        sig2 TEXT,
+        sig1p TEXT,
+        sig2p TEXT
       );
     `);
         this.db.run(`CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file);`);
         this.db.run(`CREATE INDEX IF NOT EXISTS idx_chunks_filehash ON chunks(file, fileHash);`);
+        this.db.run(`CREATE INDEX IF NOT EXISTS idx_chunks_sig1p ON chunks(sig1p);`);
+        this.db.run(`CREATE INDEX IF NOT EXISTS idx_chunks_sig2p ON chunks(sig2p);`);
     }
     persist() {
         const data = this.db.export();
@@ -130,8 +136,8 @@ class SqliteVectorStore {
         this.db.run('BEGIN;');
         try {
             const stmt = this.db.prepare(`
-        INSERT INTO chunks (id, file, fileHash, content, startLine, endLine, language, timestamp, embedding)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO chunks (id, file, fileHash, content, startLine, endLine, language, timestamp, embedding, sig1, sig2, sig1p, sig2p)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           file=excluded.file,
           fileHash=excluded.fileHash,
@@ -140,9 +146,18 @@ class SqliteVectorStore {
           endLine=excluded.endLine,
           language=excluded.language,
           timestamp=excluded.timestamp,
-          embedding=excluded.embedding;
+          embedding=excluded.embedding,
+          sig1=excluded.sig1,
+          sig2=excluded.sig2,
+          sig1p=excluded.sig1p,
+          sig2p=excluded.sig2p;
       `);
             for (const c of chunks) {
+                const emb = c.embedding ?? [];
+                const sig1 = emb.length ? this.simhashHex(emb, 1) : null;
+                const sig2 = emb.length ? this.simhashHex(emb, 2) : null;
+                const sig1p = sig1 ? sig1.slice(0, 8) : null;
+                const sig2p = sig2 ? sig2.slice(0, 8) : null;
                 stmt.run([
                     c.id,
                     c.file,
@@ -152,7 +167,11 @@ class SqliteVectorStore {
                     c.endLine,
                     c.language,
                     c.timestamp,
-                    c.embedding ? JSON.stringify(c.embedding) : null
+                    c.embedding ? JSON.stringify(c.embedding) : null,
+                    sig1,
+                    sig2,
+                    sig1p,
+                    sig2p
                 ]);
             }
             stmt.free();
@@ -176,8 +195,16 @@ class SqliteVectorStore {
     }
     async search(queryEmbedding, topK) {
         const results = [];
-        const stmt = this.db.prepare('SELECT id, file, fileHash, content, startLine, endLine, language, timestamp, embedding FROM chunks;');
+        // 轻量候选集过滤：使用 SimHash 前缀（LSH 桶）取候选，再精算余弦
+        const qSig1 = this.simhashHex(queryEmbedding, 1);
+        const qSig2 = this.simhashHex(queryEmbedding, 2);
+        const qP1 = qSig1.slice(0, 8);
+        const qP2 = qSig2.slice(0, 8);
+        // 候选集上限：避免一次拉太多导致变慢
+        const candidateLimit = 2000;
+        const stmt = this.db.prepare('SELECT id, file, fileHash, content, startLine, endLine, language, timestamp, embedding FROM chunks WHERE sig1p = ? OR sig2p = ? LIMIT ?;');
         try {
+            stmt.bind([qP1, qP2, candidateLimit]);
             while (stmt.step()) {
                 const row = stmt.getAsObject();
                 const embStr = row.embedding;
@@ -227,6 +254,55 @@ class SqliteVectorStore {
     async hasFileHash(file, hash) {
         const res = this.db.exec('SELECT 1 FROM chunks WHERE file = ? AND fileHash = ? LIMIT 1;', [file, hash]);
         return (res[0]?.values?.length ?? 0) > 0;
+    }
+    /**
+     * 基于 feature-hashing 的 SimHash（64-bit）：
+     * - 不需要存/生成随机超平面矩阵
+     * - 计算快、可重复（seed 决定哈希）
+     */
+    simhashHex(vec, seed) {
+        const acc = new Float64Array(64);
+        for (let i = 0; i < vec.length; i++) {
+            const v = vec[i];
+            if (!v)
+                continue;
+            const h = this.fnv1a32((seed * 1000003) ^ i);
+            // 用 h 派生 64 个 bit 的 +/-1，减少计算成本
+            // 每 2 bit 取一次符号（0/1 -> +1，2/3 -> -1）
+            for (let b = 0; b < 64; b++) {
+                const two = (this.rotl32(h, b & 31) >>> ((b * 2) & 30)) & 3;
+                acc[b] += (two < 2 ? 1 : -1) * v;
+            }
+        }
+        // 打包 64-bit 到 16 hex chars
+        let hi = 0n;
+        let lo = 0n;
+        for (let b = 0; b < 64; b++) {
+            const bit = acc[b] >= 0 ? 1n : 0n;
+            if (b < 32) {
+                lo |= bit << BigInt(b);
+            }
+            else {
+                hi |= bit << BigInt(b - 32);
+            }
+        }
+        const hexHi = hi.toString(16).padStart(8, '0');
+        const hexLo = lo.toString(16).padStart(8, '0');
+        return `${hexHi}${hexLo}`;
+    }
+    fnv1a32(x) {
+        // FNV-1a 32-bit for a single int
+        let h = 0x811c9dc5;
+        // 4 bytes
+        for (let k = 0; k < 4; k++) {
+            const byte = (x >>> (k * 8)) & 0xff;
+            h ^= byte;
+            h = Math.imul(h, 0x01000193);
+        }
+        return h >>> 0;
+    }
+    rotl32(x, r) {
+        return ((x << r) | (x >>> (32 - r))) >>> 0;
     }
 }
 exports.SqliteVectorStore = SqliteVectorStore;
