@@ -136,7 +136,10 @@ class SettingsPanel {
             enableIndex: config.get('enableIndex', false),
             maxConcurrent: config.get('maxConcurrent', 1),
             embedModel: config.get('embedModel', 'nomic-embed-text'),
-            enableLogging: config.get('enableLogging', true)
+            enableLogging: config.get('enableLogging', true),
+            indexCandidateLimit: config.get('indexCandidateLimit', 2000),
+            indexPrefixLength: config.get('indexPrefixLength', 8),
+            maxIndexFileSizeKB: config.get('maxIndexFileSizeKB', 500)
         };
         this._panel.webview.postMessage({
             command: 'configData',
@@ -215,7 +218,13 @@ class SettingsPanel {
         });
         try {
             await this._indexer.clearIndex();
-            await this._indexer.buildIndex();
+            await this._indexer.buildIndex((done, total) => {
+                this._panel.webview.postMessage({
+                    command: 'indexProgress',
+                    done,
+                    total
+                });
+            });
             const stats = await this._indexer.getStats();
             this._panel.webview.postMessage({
                 command: 'indexStatus',
@@ -410,6 +419,31 @@ class SettingsPanel {
             color: white;
             display: block;
         }
+
+        .progress {
+            margin-top: 10px;
+            background: var(--vscode-editor-inactiveSelectionBackground);
+            border-radius: 4px;
+            padding: 6px;
+        }
+        .progress-bar {
+            height: 8px;
+            background: var(--vscode-textLink-foreground);
+            border-radius: 4px;
+            width: 0%;
+            transition: width 0.2s ease;
+        }
+        .progress-text {
+            margin-top: 6px;
+            font-size: 12px;
+            color: var(--vscode-descriptionForeground);
+        }
+
+        .grid-3 {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+            gap: 12px;
+        }
         
         .stats {
             display: grid;
@@ -518,10 +552,32 @@ class SettingsPanel {
                 <div class="description">用于生成嵌入向量的模型名称</div>
                 <input type="text" id="embedModel" placeholder="nomic-embed-text">
             </div>
+
+            <div class="form-group grid-3">
+                <div>
+                    <label>候选上限</label>
+                    <div class="description">LSH 候选集上限（越小越快，越大越准）</div>
+                    <input type="number" id="indexCandidateLimit" min="100" max="10000" step="100">
+                </div>
+                <div>
+                    <label>前缀长度</label>
+                    <div class="description">LSH 前缀长度（hex 字符数，越长候选越少）</div>
+                    <input type="number" id="indexPrefixLength" min="4" max="16" step="1">
+                </div>
+                <div>
+                    <label>大文件阈值 (KB)</label>
+                    <div class="description">超过此大小的文件会跳过索引</div>
+                    <input type="number" id="maxIndexFileSizeKB" min="50" max="5000" step="50">
+                </div>
+            </div>
             
             <button onclick="rebuildIndex()">重建索引</button>
             <button onclick="refreshStats()">刷新统计</button>
             <div id="indexStatus" class="status"></div>
+            <div id="indexProgress" class="progress" style="display:none;">
+                <div id="indexProgressBar" class="progress-bar"></div>
+                <div id="indexProgressText" class="progress-text"></div>
+            </div>
             
             <div id="indexStats" class="stats" style="display: none;">
                 <div class="stat-item">
@@ -586,6 +642,9 @@ class SettingsPanel {
             document.getElementById('maxTokens').addEventListener('change', (e) => saveConfig('maxTokens', parseInt(e.target.value || '0')));
             document.getElementById('timeoutMs').addEventListener('change', (e) => saveConfig('timeoutMs', parseInt(e.target.value || '0')));
             document.getElementById('maxConcurrent').addEventListener('change', (e) => saveConfig('maxConcurrent', parseInt(e.target.value || '0')));
+            document.getElementById('indexCandidateLimit').addEventListener('change', (e) => saveConfig('indexCandidateLimit', parseInt(e.target.value || '0')));
+            document.getElementById('indexPrefixLength').addEventListener('change', (e) => saveConfig('indexPrefixLength', parseInt(e.target.value || '0')));
+            document.getElementById('maxIndexFileSizeKB').addEventListener('change', (e) => saveConfig('maxIndexFileSizeKB', parseInt(e.target.value || '0')));
 
             // checkboxes
             document.getElementById('enableIndex').addEventListener('change', (e) => {
@@ -606,7 +665,10 @@ class SettingsPanel {
                 maxConcurrent: parseInt(document.getElementById('maxConcurrent').value),
                 enableIndex: document.getElementById('enableIndex').checked,
                 embedModel: document.getElementById('embedModel').value,
-                enableLogging: document.getElementById('enableLogging').checked
+                enableLogging: document.getElementById('enableLogging').checked,
+                indexCandidateLimit: parseInt(document.getElementById('indexCandidateLimit').value),
+                indexPrefixLength: parseInt(document.getElementById('indexPrefixLength').value),
+                maxIndexFileSizeKB: parseInt(document.getElementById('maxIndexFileSizeKB').value)
             };
             
             for (const [key, value] of Object.entries(config)) {
@@ -631,6 +693,13 @@ class SettingsPanel {
             statusDiv.className = 'status info';
             statusDiv.textContent = '正在重建索引...';
             statusDiv.style.display = 'block';
+
+            const prog = document.getElementById('indexProgress');
+            const bar = document.getElementById('indexProgressBar');
+            const text = document.getElementById('indexProgressText');
+            prog.style.display = 'block';
+            bar.style.width = '0%';
+            text.textContent = '0%';
             
             vscode.postMessage({ command: 'rebuildIndex' });
         }
@@ -655,6 +724,9 @@ class SettingsPanel {
                     document.getElementById('enableIndex').checked = data.enableIndex;
                     document.getElementById('embedModel').value = data.embedModel;
                     document.getElementById('enableLogging').checked = data.enableLogging;
+                    document.getElementById('indexCandidateLimit').value = data.indexCandidateLimit;
+                    document.getElementById('indexPrefixLength').value = data.indexPrefixLength;
+                    document.getElementById('maxIndexFileSizeKB').value = data.maxIndexFileSizeKB;
                     
                     // 更新索引状态提示（避免卡在旧的“未启用”）
                     const indexStatusDiv0 = document.getElementById('indexStatus');
@@ -685,6 +757,10 @@ class SettingsPanel {
                     indexStatusDiv.className = \`status \${message.status}\`;
                     indexStatusDiv.textContent = message.message;
                     indexStatusDiv.style.display = 'block';
+
+                    if (message.status !== 'building') {
+                        document.getElementById('indexProgress').style.display = 'none';
+                    }
                     
                     if (message.stats) {
                         refreshStats();
@@ -704,6 +780,16 @@ class SettingsPanel {
                     } else {
                         document.getElementById('indexStats').style.display = 'none';
                     }
+                    break;
+
+                case 'indexProgress':
+                    const prog = document.getElementById('indexProgress');
+                    const bar = document.getElementById('indexProgressBar');
+                    const t = document.getElementById('indexProgressText');
+                    prog.style.display = 'block';
+                    const pct = Math.min(100, Math.round((message.done / Math.max(1, message.total)) * 100));
+                    bar.style.width = pct + '%';
+                    t.textContent = pct + '% (' + message.done + '/' + message.total + ')';
                     break;
             }
         });

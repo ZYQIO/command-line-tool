@@ -18,11 +18,16 @@ export class SqliteVectorStore implements VectorStore {
   private db!: Database;
   private SQL!: SqlJsStatic;
   private dbFile: string;
+  private candidateLimit: number;
+  private prefixLength: number;
 
   private constructor(
     private workspaceRoot: string,
-    private embeddingService: EmbeddingService
+    private embeddingService: EmbeddingService,
+    opts?: { candidateLimit?: number; prefixLength?: number }
   ) {
+    this.candidateLimit = opts?.candidateLimit ?? 2000;
+    this.prefixLength = opts?.prefixLength ?? 8;
     const vscodeDir = path.join(workspaceRoot, '.vscode');
     if (!fs.existsSync(vscodeDir)) {
       fs.mkdirSync(vscodeDir, { recursive: true });
@@ -30,8 +35,12 @@ export class SqliteVectorStore implements VectorStore {
     this.dbFile = path.join(vscodeDir, 'deepseek-index.sqlite');
   }
 
-  static async create(workspaceRoot: string, embeddingService: EmbeddingService): Promise<SqliteVectorStore> {
-    const store = new SqliteVectorStore(workspaceRoot, embeddingService);
+  static async create(
+    workspaceRoot: string,
+    embeddingService: EmbeddingService,
+    opts?: { candidateLimit?: number; prefixLength?: number }
+  ): Promise<SqliteVectorStore> {
+    const store = new SqliteVectorStore(workspaceRoot, embeddingService, opts);
     await store.init();
     return store;
   }
@@ -55,6 +64,7 @@ export class SqliteVectorStore implements VectorStore {
     }
 
     this.migrate();
+    await this.migrateSignaturesIfMissing();
   }
 
   private migrate() {
@@ -181,16 +191,13 @@ export class SqliteVectorStore implements VectorStore {
     // 轻量候选集过滤：使用 SimHash 前缀（LSH 桶）取候选，再精算余弦
     const qSig1 = this.simhashHex(queryEmbedding, 1);
     const qSig2 = this.simhashHex(queryEmbedding, 2);
-    const qP1 = qSig1.slice(0, 8);
-    const qP2 = qSig2.slice(0, 8);
-
-    // 候选集上限：避免一次拉太多导致变慢
-    const candidateLimit = 2000;
+    const qP1 = qSig1.slice(0, this.prefixLength);
+    const qP2 = qSig2.slice(0, this.prefixLength);
     const stmt = this.db.prepare(
       'SELECT id, file, fileHash, content, startLine, endLine, language, timestamp, embedding FROM chunks WHERE sig1p = ? OR sig2p = ? LIMIT ?;'
     );
     try {
-      stmt.bind([qP1, qP2, candidateLimit]);
+      stmt.bind([qP1, qP2, this.candidateLimit]);
       while (stmt.step()) {
         const row = stmt.getAsObject() as any;
         const embStr = row.embedding as string | null;
@@ -241,6 +248,59 @@ export class SqliteVectorStore implements VectorStore {
   async hasFileHash(file: string, hash: string): Promise<boolean> {
     const res = this.db.exec('SELECT 1 FROM chunks WHERE file = ? AND fileHash = ? LIMIT 1;', [file, hash]);
     return (res[0]?.values?.length ?? 0) > 0;
+  }
+
+  /**
+   * 为缺失 sig 的旧数据补齐签名，避免重建索引
+   */
+  private async migrateSignaturesIfMissing() {
+    const missing = this.db.exec('SELECT COUNT(1) AS c FROM chunks WHERE sig1 IS NULL OR sig2 IS NULL;');
+    const cnt = (missing[0]?.values?.[0]?.[0] as number) ?? 0;
+    if (cnt === 0) return;
+
+    const stmt = this.db.prepare('SELECT id, embedding FROM chunks WHERE sig1 IS NULL OR sig2 IS NULL;');
+    const updates: Array<{ id: string; sig1: string; sig2: string; sig1p: string; sig2p: string }> = [];
+    try {
+      while (stmt.step()) {
+        const row = stmt.getAsObject() as any;
+        const embStr = row.embedding as string | null;
+        if (!embStr) continue;
+        let emb: number[];
+        try {
+          emb = JSON.parse(embStr);
+        } catch {
+          continue;
+        }
+        const sig1 = this.simhashHex(emb, 1);
+        const sig2 = this.simhashHex(emb, 2);
+        updates.push({
+          id: row.id,
+          sig1,
+          sig2,
+          sig1p: sig1.slice(0, this.prefixLength),
+          sig2p: sig2.slice(0, this.prefixLength)
+        });
+      }
+    } finally {
+      stmt.free();
+    }
+
+    if (updates.length === 0) return;
+
+    this.db.run('BEGIN;');
+    try {
+      const up = this.db.prepare('UPDATE chunks SET sig1=?, sig2=?, sig1p=?, sig2p=? WHERE id=?;');
+      for (const u of updates) {
+        up.run([u.sig1, u.sig2, u.sig1p, u.sig2p, u.id]);
+      }
+      up.free();
+      this.db.run('COMMIT;');
+    } catch (e) {
+      this.db.run('ROLLBACK;');
+      throw e;
+    } finally {
+      this.persist();
+    }
   }
 
   /**

@@ -91,6 +91,27 @@
           "type": "boolean",
           "default": true,
           "description": "是否启用详细日志输出。"
+        },
+        "localDeepseekCoder.indexCandidateLimit": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 100,
+          "maximum": 10000,
+          "description": "索引检索候选集上限（越小越快，越大越准）。"
+        },
+        "localDeepseekCoder.indexPrefixLength": {
+          "type": "number",
+          "default": 8,
+          "minimum": 4,
+          "maximum": 16,
+          "description": "LSH 前缀长度（hex 字符数，越长候选越少）。"
+        },
+        "localDeepseekCoder.maxIndexFileSizeKB": {
+          "type": "number",
+          "default": 500,
+          "minimum": 50,
+          "maximum": 5000,
+          "description": "单文件索引大小上限（KB），超过则跳过。"
         }
       }
     },

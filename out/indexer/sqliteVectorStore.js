@@ -49,17 +49,19 @@ const sql_js_1 = __importDefault(require("sql.js"));
  * - 目前相似度检索仍是 O(N) 扫描（与旧实现一致），后续可再加 ANN/分桶优化
  */
 class SqliteVectorStore {
-    constructor(workspaceRoot, embeddingService) {
+    constructor(workspaceRoot, embeddingService, opts) {
         this.workspaceRoot = workspaceRoot;
         this.embeddingService = embeddingService;
+        this.candidateLimit = opts?.candidateLimit ?? 2000;
+        this.prefixLength = opts?.prefixLength ?? 8;
         const vscodeDir = path.join(workspaceRoot, '.vscode');
         if (!fs.existsSync(vscodeDir)) {
             fs.mkdirSync(vscodeDir, { recursive: true });
         }
         this.dbFile = path.join(vscodeDir, 'deepseek-index.sqlite');
     }
-    static async create(workspaceRoot, embeddingService) {
-        const store = new SqliteVectorStore(workspaceRoot, embeddingService);
+    static async create(workspaceRoot, embeddingService, opts) {
+        const store = new SqliteVectorStore(workspaceRoot, embeddingService, opts);
         await store.init();
         return store;
     }
@@ -81,6 +83,7 @@ class SqliteVectorStore {
             this.db = new this.SQL.Database();
         }
         this.migrate();
+        await this.migrateSignaturesIfMissing();
     }
     migrate() {
         this.db.run(`
@@ -198,13 +201,11 @@ class SqliteVectorStore {
         // 轻量候选集过滤：使用 SimHash 前缀（LSH 桶）取候选，再精算余弦
         const qSig1 = this.simhashHex(queryEmbedding, 1);
         const qSig2 = this.simhashHex(queryEmbedding, 2);
-        const qP1 = qSig1.slice(0, 8);
-        const qP2 = qSig2.slice(0, 8);
-        // 候选集上限：避免一次拉太多导致变慢
-        const candidateLimit = 2000;
+        const qP1 = qSig1.slice(0, this.prefixLength);
+        const qP2 = qSig2.slice(0, this.prefixLength);
         const stmt = this.db.prepare('SELECT id, file, fileHash, content, startLine, endLine, language, timestamp, embedding FROM chunks WHERE sig1p = ? OR sig2p = ? LIMIT ?;');
         try {
-            stmt.bind([qP1, qP2, candidateLimit]);
+            stmt.bind([qP1, qP2, this.candidateLimit]);
             while (stmt.step()) {
                 const row = stmt.getAsObject();
                 const embStr = row.embedding;
@@ -254,6 +255,62 @@ class SqliteVectorStore {
     async hasFileHash(file, hash) {
         const res = this.db.exec('SELECT 1 FROM chunks WHERE file = ? AND fileHash = ? LIMIT 1;', [file, hash]);
         return (res[0]?.values?.length ?? 0) > 0;
+    }
+    /**
+     * 为缺失 sig 的旧数据补齐签名，避免重建索引
+     */
+    async migrateSignaturesIfMissing() {
+        const missing = this.db.exec('SELECT COUNT(1) AS c FROM chunks WHERE sig1 IS NULL OR sig2 IS NULL;');
+        const cnt = missing[0]?.values?.[0]?.[0] ?? 0;
+        if (cnt === 0)
+            return;
+        const stmt = this.db.prepare('SELECT id, embedding FROM chunks WHERE sig1 IS NULL OR sig2 IS NULL;');
+        const updates = [];
+        try {
+            while (stmt.step()) {
+                const row = stmt.getAsObject();
+                const embStr = row.embedding;
+                if (!embStr)
+                    continue;
+                let emb;
+                try {
+                    emb = JSON.parse(embStr);
+                }
+                catch {
+                    continue;
+                }
+                const sig1 = this.simhashHex(emb, 1);
+                const sig2 = this.simhashHex(emb, 2);
+                updates.push({
+                    id: row.id,
+                    sig1,
+                    sig2,
+                    sig1p: sig1.slice(0, this.prefixLength),
+                    sig2p: sig2.slice(0, this.prefixLength)
+                });
+            }
+        }
+        finally {
+            stmt.free();
+        }
+        if (updates.length === 0)
+            return;
+        this.db.run('BEGIN;');
+        try {
+            const up = this.db.prepare('UPDATE chunks SET sig1=?, sig2=?, sig1p=?, sig2p=? WHERE id=?;');
+            for (const u of updates) {
+                up.run([u.sig1, u.sig2, u.sig1p, u.sig2p, u.id]);
+            }
+            up.free();
+            this.db.run('COMMIT;');
+        }
+        catch (e) {
+            this.db.run('ROLLBACK;');
+            throw e;
+        }
+        finally {
+            this.persist();
+        }
     }
     /**
      * 基于 feature-hashing 的 SimHash（64-bit）：

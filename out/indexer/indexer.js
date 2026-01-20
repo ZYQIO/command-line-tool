@@ -45,15 +45,17 @@ const sqliteVectorStore_1 = require("./sqliteVectorStore");
  * 主索引器：负责构建和维护代码语义索引
  */
 class Indexer {
-    constructor(workspaceRoot, embeddingService, outputChannel) {
+    constructor(workspaceRoot, embeddingService, outputChannel, opts) {
         this.workspaceRoot = workspaceRoot;
         this.embeddingService = embeddingService;
         this.outputChannel = outputChannel;
         this.isIndexing = false;
         this.chunkSize = 50; // 每个代码块的行数
         this.chunkOverlap = 10; // 代码块之间的重叠行数
-        this.maxFileSize = 500 * 1024; // 默认跳过大于 500KB 的文件
         this.jsonIndexFile = 'deepseek-index.json';
+        this.maxFileSize = (opts?.maxFileSizeKB ?? 500) * 1024;
+        this.candidateLimit = opts?.candidateLimit ?? 2000;
+        this.prefixLength = opts?.prefixLength ?? 8;
         this.fileWatcher = new fileWatcher_1.FileWatcher(workspaceRoot);
     }
     /**
@@ -63,7 +65,10 @@ class Indexer {
         this.log('初始化索引器...');
         // 初始化向量存储（优先 SQLite，失败则回退 JSON）
         try {
-            this.vectorStore = await sqliteVectorStore_1.SqliteVectorStore.create(this.workspaceRoot, this.embeddingService);
+            this.vectorStore = await sqliteVectorStore_1.SqliteVectorStore.create(this.workspaceRoot, this.embeddingService, {
+                candidateLimit: this.candidateLimit,
+                prefixLength: this.prefixLength
+            });
             this.log('向量存储: SQLite(sql.js)');
             await this.tryMigrateFromJson();
         }
@@ -78,7 +83,7 @@ class Indexer {
     /**
      * 构建初始索引
      */
-    async buildIndex() {
+    async buildIndex(progress) {
         if (this.isIndexing) {
             this.log('索引构建已在进行中，跳过');
             return;
@@ -96,6 +101,7 @@ class Indexer {
                     if (indexedCount % 10 === 0) {
                         this.log(`已索引 ${indexedCount}/${files.length} 个文件`);
                     }
+                    progress?.(indexedCount, files.length);
                 }
                 catch (error) {
                     this.log(`索引文件失败 ${file}: ${error}`);
@@ -103,6 +109,7 @@ class Indexer {
             }
             const stats = await this.vectorStore.getStats();
             this.log(`索引构建完成: ${stats.totalChunks} 个代码块，${stats.totalFiles} 个文件`);
+            progress?.(files.length, files.length);
         }
         finally {
             this.isIndexing = false;

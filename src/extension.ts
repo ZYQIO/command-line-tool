@@ -41,6 +41,9 @@ export async function activate(context: vscode.ExtensionContext) {
   const model = cfg.get<string>('model', 'deepseek-coder:6.7b-instruct');
   const maxConcurrent = cfg.get<number>('maxConcurrent', 1);
   const enableIndex = cfg.get<boolean>('enableIndex', false);
+  const candidateLimit = cfg.get<number>('indexCandidateLimit', 2000);
+  const prefixLength = cfg.get<number>('indexPrefixLength', 8);
+  const maxFileSizeKB = cfg.get<number>('maxIndexFileSizeKB', 500);
 
   // 初始化客户端
   const client = new OllamaClient(endpoint, maxConcurrent);
@@ -54,6 +57,9 @@ export async function activate(context: vscode.ExtensionContext) {
     const newCfg = vscode.workspace.getConfiguration('localDeepseekCoder');
     const enabled = newCfg.get<boolean>('enableIndex', false);
     const embed = newCfg.get<string>('embedModel', 'nomic-embed-text');
+    const newCandidateLimit = newCfg.get<number>('indexCandidateLimit', 2000);
+    const newPrefixLength = newCfg.get<number>('indexPrefixLength', 8);
+    const newMaxFileSizeKB = newCfg.get<number>('maxIndexFileSizeKB', 500);
 
     if (!workspaceRoot) {
       output.appendLine(`[索引] 跳过：无工作区（reason=${reason}）`);
@@ -76,7 +82,16 @@ export async function activate(context: vscode.ExtensionContext) {
       try {
         output.appendLine(`[索引] 启用索引器（reason=${reason}，embedModel=${embed}）`);
         const embeddingService = new EmbeddingService(client, embed);
-        indexer = new Indexer(workspaceRoot, embeddingService, output);
+        indexer = new Indexer(
+          workspaceRoot,
+          embeddingService,
+          output,
+          {
+            candidateLimit: newCandidateLimit,
+            prefixLength: newPrefixLength,
+            maxFileSizeKB: newMaxFileSizeKB
+          }
+        );
         await indexer.initialize();
 
         contextBuilder.setIndexer({
@@ -197,7 +212,13 @@ export async function activate(context: vscode.ExtensionContext) {
         client.setMaxConcurrent(newMaxConcurrent);
         output.appendLine(`[配置] 最大并发数已更新: ${newMaxConcurrent}`);
 
-        if (e.affectsConfiguration('localDeepseekCoder.enableIndex') || e.affectsConfiguration('localDeepseekCoder.embedModel')) {
+        if (
+          e.affectsConfiguration('localDeepseekCoder.enableIndex') ||
+          e.affectsConfiguration('localDeepseekCoder.embedModel') ||
+          e.affectsConfiguration('localDeepseekCoder.indexCandidateLimit') ||
+          e.affectsConfiguration('localDeepseekCoder.indexPrefixLength') ||
+          e.affectsConfiguration('localDeepseekCoder.maxIndexFileSizeKB')
+        ) {
           refreshIndexer('configChanged').catch(err => output.appendLine(`[索引] refreshIndexer 失败: ${err}`));
         }
       }

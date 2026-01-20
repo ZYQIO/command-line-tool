@@ -71,6 +71,9 @@ async function activate(context) {
     const model = cfg.get('model', 'deepseek-coder:6.7b-instruct');
     const maxConcurrent = cfg.get('maxConcurrent', 1);
     const enableIndex = cfg.get('enableIndex', false);
+    const candidateLimit = cfg.get('indexCandidateLimit', 2000);
+    const prefixLength = cfg.get('indexPrefixLength', 8);
+    const maxFileSizeKB = cfg.get('maxIndexFileSizeKB', 500);
     // 初始化客户端
     const client = new ollamaClient_1.OllamaClient(endpoint, maxConcurrent);
     // 初始化组件
@@ -81,6 +84,9 @@ async function activate(context) {
         const newCfg = vscode.workspace.getConfiguration('localDeepseekCoder');
         const enabled = newCfg.get('enableIndex', false);
         const embed = newCfg.get('embedModel', 'nomic-embed-text');
+        const newCandidateLimit = newCfg.get('indexCandidateLimit', 2000);
+        const newPrefixLength = newCfg.get('indexPrefixLength', 8);
+        const newMaxFileSizeKB = newCfg.get('maxIndexFileSizeKB', 500);
         if (!workspaceRoot) {
             output.appendLine(`[索引] 跳过：无工作区（reason=${reason}）`);
             return;
@@ -100,7 +106,11 @@ async function activate(context) {
             try {
                 output.appendLine(`[索引] 启用索引器（reason=${reason}，embedModel=${embed}）`);
                 const embeddingService = new embeddingService_1.EmbeddingService(client, embed);
-                indexer = new indexer_1.Indexer(workspaceRoot, embeddingService, output);
+                indexer = new indexer_1.Indexer(workspaceRoot, embeddingService, output, {
+                    candidateLimit: newCandidateLimit,
+                    prefixLength: newPrefixLength,
+                    maxFileSizeKB: newMaxFileSizeKB
+                });
                 await indexer.initialize();
                 contextBuilder.setIndexer({
                     search: (query, topK) => indexer.search(query, topK)
@@ -197,7 +207,11 @@ async function activate(context) {
             const newMaxConcurrent = newCfg.get('maxConcurrent', 1);
             client.setMaxConcurrent(newMaxConcurrent);
             output.appendLine(`[配置] 最大并发数已更新: ${newMaxConcurrent}`);
-            if (e.affectsConfiguration('localDeepseekCoder.enableIndex') || e.affectsConfiguration('localDeepseekCoder.embedModel')) {
+            if (e.affectsConfiguration('localDeepseekCoder.enableIndex') ||
+                e.affectsConfiguration('localDeepseekCoder.embedModel') ||
+                e.affectsConfiguration('localDeepseekCoder.indexCandidateLimit') ||
+                e.affectsConfiguration('localDeepseekCoder.indexPrefixLength') ||
+                e.affectsConfiguration('localDeepseekCoder.maxIndexFileSizeKB')) {
                 refreshIndexer('configChanged').catch(err => output.appendLine(`[索引] refreshIndexer 失败: ${err}`));
             }
         }
