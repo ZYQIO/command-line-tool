@@ -296,9 +296,10 @@ export class Indexer {
    * 通过 vscode 的文件查找，尊重 .gitignore
    */
   private async getIndexableFiles(): Promise<string[]> {
-    const pattern = new vscode.RelativePattern(this.workspaceRoot, '**/*.{ts,tsx,js,jsx,vue}');
+    // 在 Cursor 环境中，RelativePattern 传 workspaceRoot(string) 可能会导致 findFiles 返回空
+    // 这里改用工作区级 pattern，更通用且同样会尊重 .gitignore
     const uris = await vscode.workspace.findFiles(
-      pattern,
+      '**/*.{ts,tsx,js,jsx,vue}',
       '{**/node_modules/**,**/.git/**,**/dist/**,**/out/**,**/build/**}'
     );
     return uris.map(u => u.fsPath);

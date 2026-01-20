@@ -137,11 +137,12 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(statusBarItem);
 
   // 注册 Inline Completion Provider
+  // Cursor 可能使用多种 scheme（vfs/untitled/自定义），这里不限制 scheme，避免 provider 根本不触发
   const selector: vscode.DocumentSelector = [
-    { language: 'javascript', scheme: 'file' },
-    { language: 'javascriptreact', scheme: 'file' },
-    { language: 'typescript', scheme: 'file' },
-    { language: 'typescriptreact', scheme: 'file' }
+    { language: 'javascript' },
+    { language: 'javascriptreact' },
+    { language: 'typescript' },
+    { language: 'typescriptreact' }
   ];
 
   const provider: vscode.InlineCompletionItemProvider = {
@@ -151,18 +152,28 @@ export async function activate(context: vscode.ExtensionContext) {
       context: vscode.InlineCompletionContext,
       token: vscode.CancellationToken
     ): Promise<vscode.InlineCompletionList | undefined> {
+      output.appendLine(
+        `[inline补全] 提供函数被调用: file=${document.fileName}, scheme=${document.uri.scheme}, line=${position.line + 1}, col=${position.character}, triggerKind=${context.triggerKind}`
+      );
+
       // 如果补全列表已打开，让列表优先
       if (context.selectedCompletionInfo) {
+        output.appendLine('[inline补全] 已有补全列表打开，跳过');
         return;
       }
 
       // 只在自动触发时响应
-      if (context.triggerKind !== vscode.InlineCompletionTriggerKind.Automatic) {
+      if (
+        context.triggerKind !== vscode.InlineCompletionTriggerKind.Automatic &&
+        context.triggerKind !== vscode.InlineCompletionTriggerKind.Invoke
+      ) {
+        output.appendLine(`[inline补全] triggerKind=${context.triggerKind} 非 Automatic/Invoke，跳过`);
         return;
       }
 
       // 检查是否应该触发
       if (!completionProvider.shouldTrigger(document, position)) {
+        output.appendLine('[inline补全] shouldTrigger=false，跳过');
         return;
       }
 
