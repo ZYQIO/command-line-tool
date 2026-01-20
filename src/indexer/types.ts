@@ -5,6 +5,7 @@
 export type CodeChunk = {
   id: string;
   file: string;
+  fileHash?: string;
   content: string;
   startLine: number;
   endLine: number;
@@ -58,4 +59,9 @@ export interface VectorStore {
    * 获取索引统计信息
    */
   getStats(): Promise<{ totalChunks: number; totalFiles: number }>;
+
+  /**
+   * 检查文件是否已使用给定 hash 索引过（用于增量跳过）
+   */
+  hasFileHash(file: string, hash: string): Promise<boolean>;
 }

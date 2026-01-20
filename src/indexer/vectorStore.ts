@@ -113,6 +113,15 @@ export class FileVectorStore implements VectorStore {
     };
   }
 
+  async hasFileHash(file: string, hash: string): Promise<boolean> {
+    for (const chunk of this.chunks.values()) {
+      if (chunk.file === file && chunk.fileHash && chunk.fileHash === hash) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private load() {
     try {
       if (fs.existsSync(this.indexFile)) {

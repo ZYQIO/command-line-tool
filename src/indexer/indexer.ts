@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
+import * as crypto from 'crypto';
 import { VectorStore, CodeChunk, SearchResult } from './types';
 import { EmbeddingService } from './embeddingService';
 import { FileVectorStore } from './vectorStore';
@@ -15,6 +16,7 @@ export class Indexer {
   private isIndexing = false;
   private readonly chunkSize = 50; // 每个代码块的行数
   private readonly chunkOverlap = 10; // 代码块之间的重叠行数
+  private readonly maxFileSize = 500 * 1024; // 默认跳过大于 500KB 的文件
 
   constructor(
     private workspaceRoot: string,
@@ -53,8 +55,8 @@ export class Indexer {
     this.log('开始构建索引...');
 
     try {
-      const files = await this.fileWatcher.getIndexableFiles();
-      this.log(`找到 ${files.length} 个文件需要索引`);
+      const files = await this.getIndexableFiles();
+      this.log(`找到 ${files.length} 个文件需要索引（已包含过滤）`);
 
       let indexedCount = 0;
       for (const file of files) {
@@ -81,14 +83,26 @@ export class Indexer {
    */
   private async indexFile(filePath: string): Promise<void> {
     try {
+      const stat = fs.statSync(filePath);
+      if (stat.size > this.maxFileSize) {
+        this.log(`跳过大文件: ${filePath} (${Math.round(stat.size / 1024)} KB)`);
+        return;
+      }
+
       const content = fs.readFileSync(filePath, 'utf-8');
+      const fileHash = this.computeHash(content);
+
+      // 如果文件 hash 未变化，跳过重建
+      const same = await this.vectorStore.hasFileHash(filePath, fileHash);
+      if (same) {
+        return;
+      }
+
       const language = this.detectLanguage(filePath);
-      const chunks = this.splitIntoChunks(content, filePath, language);
+      const chunks = this.splitIntoChunks(content, filePath, language, fileHash);
 
-      // 删除旧索引
+      // 删除旧索引后添加新索引
       await this.vectorStore.deleteFileChunks(filePath);
-
-      // 添加新索引
       await this.vectorStore.addChunks(chunks);
     } catch (error) {
       throw new Error(`索引文件失败: ${error}`);
@@ -101,7 +115,8 @@ export class Indexer {
   private splitIntoChunks(
     content: string,
     filePath: string,
-    language: string
+    language: string,
+    fileHash: string
   ): CodeChunk[] {
     const lines = content.split('\n');
     const chunks: CodeChunk[] = [];
@@ -119,6 +134,7 @@ export class Indexer {
       const chunk: CodeChunk = {
         id: `${filePath}:${i}-${endLine}`,
         file: filePath,
+        fileHash,
         content: chunkContent,
         startLine: i,
         endLine: endLine - 1,
@@ -219,5 +235,21 @@ export class Indexer {
     } else {
       console.log(`[索引器] ${message}`);
     }
+  }
+
+  /**
+   * 通过 vscode 的文件查找，尊重 .gitignore
+   */
+  private async getIndexableFiles(): Promise<string[]> {
+    const pattern = new vscode.RelativePattern(this.workspaceRoot, '**/*.{ts,tsx,js,jsx,vue}');
+    const uris = await vscode.workspace.findFiles(
+      pattern,
+      '{**/node_modules/**,**/.git/**,**/dist/**,**/out/**,**/build/**}'
+    );
+    return uris.map(u => u.fsPath);
+  }
+
+  private computeHash(content: string): string {
+    return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
   }
 }

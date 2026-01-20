@@ -129,6 +129,14 @@ class FileVectorStore {
             totalFiles: files.size
         };
     }
+    async hasFileHash(file, hash) {
+        for (const chunk of this.chunks.values()) {
+            if (chunk.file === file && chunk.fileHash && chunk.fileHash === hash) {
+                return true;
+            }
+        }
+        return false;
+    }
     load() {
         try {
             if (fs.existsSync(this.indexFile)) {

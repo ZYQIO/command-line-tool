@@ -34,8 +34,10 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Indexer = void 0;
+const vscode = __importStar(require("vscode"));
 const path = __importStar(require("path"));
 const fs = __importStar(require("fs"));
+const crypto = __importStar(require("crypto"));
 const vectorStore_1 = require("./vectorStore");
 const fileWatcher_1 = require("./fileWatcher");
 /**
@@ -49,6 +51,7 @@ class Indexer {
         this.isIndexing = false;
         this.chunkSize = 50; // 每个代码块的行数
         this.chunkOverlap = 10; // 代码块之间的重叠行数
+        this.maxFileSize = 500 * 1024; // 默认跳过大于 500KB 的文件
         this.vectorStore = new vectorStore_1.FileVectorStore(workspaceRoot, embeddingService);
         this.fileWatcher = new fileWatcher_1.FileWatcher(workspaceRoot);
     }
@@ -72,8 +75,8 @@ class Indexer {
         this.isIndexing = true;
         this.log('开始构建索引...');
         try {
-            const files = await this.fileWatcher.getIndexableFiles();
-            this.log(`找到 ${files.length} 个文件需要索引`);
+            const files = await this.getIndexableFiles();
+            this.log(`找到 ${files.length} 个文件需要索引（已包含过滤）`);
             let indexedCount = 0;
             for (const file of files) {
                 try {
@@ -99,12 +102,22 @@ class Indexer {
      */
     async indexFile(filePath) {
         try {
+            const stat = fs.statSync(filePath);
+            if (stat.size > this.maxFileSize) {
+                this.log(`跳过大文件: ${filePath} (${Math.round(stat.size / 1024)} KB)`);
+                return;
+            }
             const content = fs.readFileSync(filePath, 'utf-8');
+            const fileHash = this.computeHash(content);
+            // 如果文件 hash 未变化，跳过重建
+            const same = await this.vectorStore.hasFileHash(filePath, fileHash);
+            if (same) {
+                return;
+            }
             const language = this.detectLanguage(filePath);
-            const chunks = this.splitIntoChunks(content, filePath, language);
-            // 删除旧索引
+            const chunks = this.splitIntoChunks(content, filePath, language, fileHash);
+            // 删除旧索引后添加新索引
             await this.vectorStore.deleteFileChunks(filePath);
-            // 添加新索引
             await this.vectorStore.addChunks(chunks);
         }
         catch (error) {
@@ -114,7 +127,7 @@ class Indexer {
     /**
      * 将文件内容分割成代码块
      */
-    splitIntoChunks(content, filePath, language) {
+    splitIntoChunks(content, filePath, language, fileHash) {
         const lines = content.split('\n');
         const chunks = [];
         for (let i = 0; i < lines.length; i += this.chunkSize - this.chunkOverlap) {
@@ -128,6 +141,7 @@ class Indexer {
             const chunk = {
                 id: `${filePath}:${i}-${endLine}`,
                 file: filePath,
+                fileHash,
                 content: chunkContent,
                 startLine: i,
                 endLine: endLine - 1,
@@ -218,6 +232,17 @@ class Indexer {
         else {
             console.log(`[索引器] ${message}`);
         }
+    }
+    /**
+     * 通过 vscode 的文件查找，尊重 .gitignore
+     */
+    async getIndexableFiles() {
+        const pattern = new vscode.RelativePattern(this.workspaceRoot, '**/*.{ts,tsx,js,jsx,vue}');
+        const uris = await vscode.workspace.findFiles(pattern, '{**/node_modules/**,**/.git/**,**/dist/**,**/out/**,**/build/**}');
+        return uris.map(u => u.fsPath);
+    }
+    computeHash(content) {
+        return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
     }
 }
 exports.Indexer = Indexer;
