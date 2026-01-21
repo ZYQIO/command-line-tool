@@ -7,6 +7,58 @@ import { SettingsPanel } from './settingsPanel';
 let statusBarItem: vscode.StatusBarItem;
 let indexer: Indexer | null = null;
 
+type InlineCacheEntry = {
+  insertText: string;
+  createdAt: number;
+  docUri: string;
+  line: number;
+  character: number;
+  /**
+   * 轻量 key，用于确保缓存只在“同一光标上下文”下复用
+   * 这里用当前行光标前文本（trim 后）做近似即可
+   */
+  contextKey: string;
+};
+
+// 用于“结果就绪后强制刷新 inline suggest”，避免 VS Code/Cursor 被其他 inline 建议抢占后不自动切换
+const inlineResultCache = new Map<string, InlineCacheEntry>();
+const INLINE_CACHE_TTL_MS = 2500;
+
+function makeInlineCacheKey(doc: vscode.TextDocument, pos: vscode.Position): string {
+  return `${doc.uri.toString()}::${pos.line}:${pos.character}`;
+}
+
+function computeContextKey(doc: vscode.TextDocument, pos: vscode.Position): string {
+  try {
+    const line = doc.lineAt(pos.line).text;
+    const before = line.slice(0, pos.character);
+    // 控制长度，避免 key 过大
+    return before.trimEnd().slice(-80);
+  } catch {
+    return '';
+  }
+}
+
+function getCachedInlineResult(doc: vscode.TextDocument, pos: vscode.Position): string | null {
+  const key = makeInlineCacheKey(doc, pos);
+  const entry = inlineResultCache.get(key);
+  if (!entry) return null;
+  const expired = Date.now() - entry.createdAt > INLINE_CACHE_TTL_MS;
+  if (expired) {
+    inlineResultCache.delete(key);
+    return null;
+  }
+  // 只有当当前上下文一致时才复用
+  const ctx = computeContextKey(doc, pos);
+  if (ctx !== entry.contextKey) {
+    inlineResultCache.delete(key);
+    return null;
+  }
+  // 命中后立即删除，避免重复触发/闪烁
+  inlineResultCache.delete(key);
+  return entry.insertText;
+}
+
 export async function activate(context: vscode.ExtensionContext) {
   const output = vscode.window.createOutputChannel('Local DeepSeek Coder');
   context.subscriptions.push(output);
@@ -171,10 +223,29 @@ export async function activate(context: vscode.ExtensionContext) {
         `[inline补全] 提供函数被调用: file=${document.fileName}, scheme=${document.uri.scheme}, line=${position.line + 1}, col=${position.character}, triggerKind=${context.triggerKind}`
       );
 
+      // 先尝试返回缓存结果（用于“结果已生成但未展示”的场景）
+      const cached = getCachedInlineResult(document, position);
+      if (cached) {
+        output.appendLine('[inline补全] 命中缓存结果，直接返回以抢占展示');
+        const range = new vscode.Range(position, position);
+        return { items: [new vscode.InlineCompletionItem(cached, range)] };
+      }
+
       // 如果补全列表已打开，让列表优先
+      const suggestVisible = Boolean(context.selectedCompletionInfo);
       if (context.selectedCompletionInfo) {
-        output.appendLine('[inline补全] 已有补全列表打开，跳过');
-        return;
+        // 之前这里直接跳过会导致：IntelliSense/Copilot 的建议列表一出现，我们的 inline 永远不展示。
+        // 现在改为“仍然尝试返回 inline”，让 VS Code 有机会显示 ghost text（用户选择共存策略）。
+        output.appendLine('[inline补全] 检测到建议列表打开（selectedCompletionInfo 存在），仍然尝试返回 inline');
+      }
+      const forceWhenSuggestVisible = vscode.workspace
+        .getConfiguration('localDeepseekCoder')
+        .get<boolean>('forceInlineWhenSuggestVisible', true);
+
+      // 体验优化：如果建议列表已打开且用户选择“强制 inline”，尽早尝试关闭列表，减少“先弹出再关闭”的闪烁时间。
+      if (suggestVisible && forceWhenSuggestVisible) {
+        // 不 await：避免阻塞补全流程；尽快发出关闭指令即可
+        void vscode.commands.executeCommand('hideSuggestWidget');
       }
 
       // 只在自动触发时响应
@@ -210,6 +281,65 @@ export async function activate(context: vscode.ExtensionContext) {
 
         const range = new vscode.Range(position, position);
         const completion = new vscode.InlineCompletionItem(insertText, range);
+
+        let didForceRefresh = false;
+        // 当建议列表打开时，VS Code 往往不会显示 inline ghost text。
+        // 体验优化：不要“当场 hide+trigger 再 return completion”，这样常见的观感是：列表闪一下 -> 关掉 -> 再过一会才出 inline。
+        // 改为：把结果写入短缓存 + 触发一次 inlineSuggest，让下一次 provider 调用命中缓存并“秒回”，减少抖动与重复触发。
+        if (suggestVisible && forceWhenSuggestVisible && !token.isCancellationRequested) {
+          try {
+            const active = vscode.window.activeTextEditor;
+            const sameDoc = active?.document.uri.toString() === document.uri.toString();
+            const samePos =
+              active?.selection.active.line === position.line &&
+              active?.selection.active.character === position.character;
+            if (sameDoc && samePos) {
+              const cacheKey = makeInlineCacheKey(document, position);
+              inlineResultCache.set(cacheKey, {
+                insertText,
+                createdAt: Date.now(),
+                docUri: document.uri.toString(),
+                line: position.line,
+                character: position.character,
+                contextKey: computeContextKey(document, position)
+              });
+              output.appendLine('[inline补全] suggest widget 打开：已缓存结果，触发 inlineSuggest 以用缓存“秒回”显示');
+              didForceRefresh = true;
+              // 先关列表，再触发 inline（不 await trigger，避免卡顿；缓存命中会很快）
+              void vscode.commands.executeCommand('hideSuggestWidget');
+              void vscode.commands.executeCommand('editor.action.inlineSuggest.trigger');
+              // 当前这一轮直接返回 completion 往往也不展示；让下一轮命中缓存更稳定
+              return;
+            }
+          } catch (e) {
+            output.appendLine(`[inline补全] 强制 inline 体验优化失败（忽略）: ${e}`);
+          }
+        }
+
+        // 关键：如果当前已经有别的 inline 建议在显示，VS Code/Cursor 有时不会自动切换到我们这条。
+        // 做法：先把结果缓存起来，然后主动触发一次 inlineSuggest，让下一次 provider 调用能“秒回”并获得展示机会。
+        try {
+          const active = vscode.window.activeTextEditor;
+          const sameDoc = active?.document.uri.toString() === document.uri.toString();
+          const samePos = active?.selection.active.line === position.line && active?.selection.active.character === position.character;
+          if (sameDoc && samePos && !token.isCancellationRequested && !didForceRefresh) {
+            const cacheKey = makeInlineCacheKey(document, position);
+            inlineResultCache.set(cacheKey, {
+              insertText,
+              createdAt: Date.now(),
+              docUri: document.uri.toString(),
+              line: position.line,
+              character: position.character,
+              contextKey: computeContextKey(document, position)
+            });
+            output.appendLine('[inline补全] 已缓存结果，触发 editor.action.inlineSuggest.trigger 以刷新展示');
+            // 触发后，provideInlineCompletionItems 会再次被调用，此时将命中缓存并立即返回
+            void vscode.commands.executeCommand('editor.action.inlineSuggest.trigger');
+          }
+        } catch (e) {
+          output.appendLine(`[inline补全] 触发刷新失败（忽略）: ${e}`);
+        }
+
         return { items: [completion] };
       } catch (e) {
         updateStatusBar('error', model);

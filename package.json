@@ -119,6 +119,11 @@
           "minimum": 50,
           "maximum": 5000,
           "description": "单文件索引大小上限（KB），超过则跳过。"
+        },
+        "localDeepseekCoder.forceInlineWhenSuggestVisible": {
+          "type": "boolean",
+          "default": true,
+          "description": "当 IntelliSense/其它扩展的建议列表（suggest widget）打开时，仍强制展示本插件的 inline 补全（会自动关闭建议列表以显示 ghost text）。"
         }
       }
     },
