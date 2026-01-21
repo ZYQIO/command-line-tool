@@ -18,6 +18,9 @@
     "*"
   ],
   "main": "./out/extension.js",
+  "bin": {
+    "ai-local": "./out/cli.js"
+  },
   "contributes": {
     "commands": [
       {
@@ -133,7 +136,8 @@
     "watch": "tsc -watch -p ./",
     "lint": "echo \"No lint configured\"",
     "test": "jest",
-    "test:watch": "jest --watch"
+    "test:watch": "jest --watch",
+    "cli": "node ./out/cli.js --help"
   },
   "dependencies": {
     "sql.js": "^1.10.3"

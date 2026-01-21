@@ -1,0 +1,177 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.ContextBuilderCore = void 0;
+/**
+ * Core 版本上下文构建器：仅依赖 DocumentSnapshot / CursorPosition，不依赖 VS Code
+ * 编辑器层负责维护 editHistory 和 indexer 实例，并在需要时注入或同步
+ */
+class ContextBuilderCore {
+    constructor() {
+        this.editHistory = [];
+        this.maxEditHistory = 10;
+    }
+    /**
+     * 供上层记录编辑历史（VS Code、CLI 各自实现策略）
+     */
+    recordEdit(edit) {
+        this.editHistory.unshift(edit);
+        if (this.editHistory.length > this.maxEditHistory) {
+            this.editHistory = this.editHistory.slice(0, this.maxEditHistory);
+        }
+    }
+    /**
+     * 构建完整的上下文
+     */
+    async buildContext(document, cursor, options = {}) {
+        const { maxPrefixLines = 50, maxSuffixLines = 10, maxPrefixChars = 400, maxSuffixChars = 120, includeRecentEdits = false, includeSemanticContext = false, semanticTopK = 3 } = options;
+        const allLines = document.text.split('\n');
+        const startLine = Math.max(0, cursor.line - maxPrefixLines);
+        const endLine = Math.min(allLines.length - 1, cursor.line + maxSuffixLines);
+        const beforeLines = allLines.slice(startLine, cursor.line);
+        const currentLine = allLines[cursor.line] ?? '';
+        const beforeCursorInLine = currentLine.slice(0, cursor.character);
+        beforeLines.push(beforeCursorInLine);
+        const afterCursorInLine = currentLine.slice(cursor.character);
+        const afterLines = [afterCursorInLine, ...allLines.slice(cursor.line + 1, endLine + 1)];
+        let prefix = beforeLines.join('\n');
+        let suffix = afterLines.join('\n');
+        // 截断到字符限制
+        prefix = prefix.slice(-maxPrefixChars);
+        suffix = suffix.slice(0, maxSuffixChars);
+        const language = document.languageId;
+        const isFrontendTsLike = language === 'typescript' ||
+            language === 'typescriptreact' ||
+            language === 'javascript' ||
+            language === 'javascriptreact' ||
+            language === 'vue';
+        const languageHint = isFrontendTsLike ? 'TypeScript/Vue frontend' : language;
+        const recentEdits = includeRecentEdits
+            ? this.getRecentEdits(document.uri, cursor)
+            : [];
+        const semanticSnippets = includeSemanticContext
+            ? await this.collectSemanticContext(prefix, language, semanticTopK)
+            : [];
+        const prompt = this.buildPrompt({
+            prefix,
+            suffix,
+            languageHint,
+            recentEdits,
+            semanticSnippets
+        });
+        return {
+            prefix,
+            suffix,
+            language,
+            languageHint,
+            recentEdits,
+            semanticSnippets,
+            prompt
+        };
+    }
+    /**
+     * 设置索引器（用于 RAG 检索）
+     */
+    setIndexer(indexer) {
+        this.indexer = indexer;
+    }
+    /**
+     * 判定当前场景（代码/注释/字符串）
+     * 这里仅使用当前行文本和光标前内容进行启发式判断
+     */
+    detectContext(lineText, cursorChar) {
+        const textBeforeCursor = lineText.slice(0, cursorChar);
+        // 检查是否在注释中
+        if (textBeforeCursor.includes('//') || textBeforeCursor.match(/\/\*/)) {
+            return 'comment';
+        }
+        // 检查是否在字符串中
+        const countUnescaped = (text, quote) => {
+            const regex = new RegExp(`(?<!\\\\)${quote}`, 'g');
+            return (text.match(regex) || []).length;
+        };
+        const singleQuotes = countUnescaped(textBeforeCursor, '\'');
+        const doubleQuotes = countUnescaped(textBeforeCursor, '"');
+        const backticks = countUnescaped(textBeforeCursor, '`');
+        // 奇数个未闭合引号视为在字符串中
+        if (singleQuotes % 2 === 1 || doubleQuotes % 2 === 1 || backticks % 2 === 1) {
+            return 'string';
+        }
+        return 'code';
+    }
+    /**
+     * 获取最近的编辑历史
+     */
+    getRecentEdits(currentFile, currentPosition) {
+        const fiveMinutesAgo = Date.now() - 5 * 60 * 1000;
+        return this.editHistory
+            .filter(edit => edit.timestamp > fiveMinutesAgo)
+            .filter(edit => {
+            if (edit.file === currentFile) {
+                const distance = Math.abs(edit.position.line - currentPosition.line);
+                return distance > 5;
+            }
+            return true;
+        })
+            .slice(0, 5);
+    }
+    /**
+     * 收集语义上下文（需要索引器支持）
+     */
+    async collectSemanticContext(query, language, topK) {
+        if (!this.indexer) {
+            return [];
+        }
+        try {
+            const results = await this.indexer.search(query, topK);
+            return results.map(result => ({
+                file: result.chunk.file,
+                content: result.chunk.content,
+                startLine: result.chunk.startLine,
+                endLine: result.chunk.endLine,
+                score: result.score
+            }));
+        }
+        catch {
+            return [];
+        }
+    }
+    /**
+     * 构建补全提示
+     */
+    buildPrompt(params) {
+        const { prefix, suffix, languageHint, recentEdits, semanticSnippets } = params;
+        const promptLines = [
+            'You are a TypeScript/Vue CODE COMPLETION engine.',
+            'Output ONLY code tokens to insert at the cursor.',
+            'Hard rules:',
+            '1) Code only, no explanation.',
+            '2) No markdown, no comments.',
+            '3) Keep it short and syntactically correct.',
+            '',
+            `Language: ${languageHint}`
+        ];
+        if (semanticSnippets.length > 0) {
+            promptLines.push('', 'Relevant code from project:');
+            for (const snippet of semanticSnippets.slice(0, 3)) {
+                promptLines.push(`// From ${snippet.file}:${snippet.startLine}`);
+                promptLines.push(snippet.content.slice(0, 200));
+            }
+            promptLines.push('');
+        }
+        if (recentEdits.length > 0) {
+            promptLines.push('', 'Recent edits (for context):');
+            for (const edit of recentEdits.slice(0, 3)) {
+                const fileName = edit.file.split(/[/\\]/).pop() || edit.file;
+                promptLines.push(`// ${fileName}:${edit.position.line + 1} - "${edit.text.slice(0, 50)}"`);
+            }
+            promptLines.push('');
+        }
+        promptLines.push('User code before cursor:', prefix, '', 'User code after cursor:', suffix, '', 'Completion (code only):');
+        return promptLines.join('\n');
+    }
+    clearEditHistory() {
+        this.editHistory = [];
+    }
+}
+exports.ContextBuilderCore = ContextBuilderCore;
+//# sourceMappingURL=contextBuilderCore.js.map

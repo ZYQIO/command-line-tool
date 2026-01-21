@@ -1,7 +1,4 @@
 import * as vscode from 'vscode';
-import { OllamaClient } from './ollamaClient';
-import { ContextBuilder } from './contextBuilder';
-import { PostProcessor } from './postProcessor';
 import { CompletionProvider } from './completionProvider';
 import { EmbeddingService } from './indexer/embeddingService';
 import { Indexer } from './indexer/indexer';
@@ -45,14 +42,23 @@ export async function activate(context: vscode.ExtensionContext) {
   const prefixLength = cfg.get<number>('indexPrefixLength', 8);
   const maxFileSizeKB = cfg.get<number>('maxIndexFileSizeKB', 500);
 
-  // 初始化客户端
-  const client = new OllamaClient(endpoint, maxConcurrent);
-  
-  // 初始化组件
-  const contextBuilder = new ContextBuilder();
+  // 初始化 Core 客户端和组件
+  const { OllamaClientCore } = await import('./core/ollamaClientCore');
+  const { ContextBuilderCore } = await import('./core/contextBuilderCore');
+  const { PostProcessor } = await import('./core/postProcessor');
+  const { CompletionEngine } = await import('./core/completionEngine');
+
+  const clientCore = new OllamaClientCore(endpoint, maxConcurrent);
+  const contextBuilderCore = new ContextBuilderCore();
   const postProcessor = new PostProcessor();
-  const completionProvider = new CompletionProvider(client, contextBuilder, postProcessor, output);
-  context.subscriptions.push(contextBuilder);
+  const engine = new CompletionEngine({
+    client: clientCore,
+    contextBuilder: contextBuilderCore,
+    postProcessor,
+    log: (msg) => output.appendLine(msg)
+  });
+
+  const completionProvider = new CompletionProvider(engine, contextBuilderCore, clientCore, postProcessor, output);
 
   async function refreshIndexer(reason: string) {
     const newCfg = vscode.workspace.getConfiguration('localDeepseekCoder');
@@ -82,7 +88,16 @@ export async function activate(context: vscode.ExtensionContext) {
     if (!indexer) {
       try {
         output.appendLine(`[索引] 启用索引器（reason=${reason}，embedModel=${embed}）`);
-        const embeddingService = new EmbeddingService(client, embed);
+        const embeddingService = new EmbeddingService({
+          generateEmbedding: (args: { text: string; timeoutMs: number }) =>
+            clientCore.generateEmbedding({
+              request: {
+                model: embed,
+                prompt: args.text
+              },
+              timeoutMs: args.timeoutMs
+            })
+        } as any, embed);
         indexer = new Indexer(
           workspaceRoot,
           embeddingService,
@@ -95,7 +110,7 @@ export async function activate(context: vscode.ExtensionContext) {
         );
         await indexer.initialize();
 
-        contextBuilder.setIndexer({
+        contextBuilderCore.setIndexer({
           search: (query: string, topK: number) => indexer!.search(query, topK)
         });
 
@@ -213,7 +228,7 @@ export async function activate(context: vscode.ExtensionContext) {
   output.appendLine(`[注册] Inline Completion Provider 已注册`);
 
   // 注册命令
-  registerCommands(context, output, client, completionProvider);
+  registerCommands(context, output, completionProvider);
 
   // 监听配置变更
   context.subscriptions.push(
@@ -221,7 +236,7 @@ export async function activate(context: vscode.ExtensionContext) {
       if (e.affectsConfiguration('localDeepseekCoder')) {
         const newCfg = vscode.workspace.getConfiguration('localDeepseekCoder');
         const newMaxConcurrent = newCfg.get<number>('maxConcurrent', 1);
-        client.setMaxConcurrent(newMaxConcurrent);
+        clientCore.setMaxConcurrent(newMaxConcurrent);
         output.appendLine(`[配置] 最大并发数已更新: ${newMaxConcurrent}`);
 
         if (
@@ -253,7 +268,6 @@ function updateStatusBar(status: 'ready' | 'generating' | 'error', model: string
 function registerCommands(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
-  client: OllamaClient,
   completionProvider: CompletionProvider
 ) {
   // 测试命令
@@ -279,7 +293,8 @@ function registerCommands(
     output.appendLine(`[测试] Endpoint: ${endpoint}`);
     output.appendLine(`[测试] Model: ${model}`);
     
-    const testClient = new OllamaClient(endpoint);
+    const { OllamaClientCore } = await import('./core/ollamaClientCore');
+    const testClient = new OllamaClientCore(endpoint);
     const testPrompt = `你是一个代码补全引擎。只输出代码，不要解释。
 语言：TypeScript
 光标前：const arr = [1, 2, 3];
@@ -289,20 +304,19 @@ const doubled = arr.
     
     try {
       const startTime = Date.now();
-      const text = await testClient.generateText({
-        request: {
-          model,
-          prompt: testPrompt,
-          options: {
-            num_predict: 50,
-            temperature: 0.2,
-            top_p: 0.9,
-            stop: ['```', '\n\n']
-          }
-        },
-        timeoutMs: timeoutMs * 2,
-        cancellationToken: undefined
-      });
+        const text = await testClient.generateText({
+          request: {
+            model,
+            prompt: testPrompt,
+            options: {
+              num_predict: 50,
+              temperature: 0.2,
+              top_p: 0.9,
+              stop: ['```', '\n\n']
+            }
+          },
+          timeoutMs: timeoutMs * 2
+        });
       
       const duration = Date.now() - startTime;
       output.appendLine(`[测试] ✅ 请求成功！响应时间: ${duration}ms`);

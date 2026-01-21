@@ -39,9 +39,10 @@ const vscode = __importStar(require("vscode"));
  * 补全提供者：封装补全逻辑
  */
 class CompletionProvider {
-    constructor(client, contextBuilder, postProcessor, outputChannel) {
-        this.client = client;
-        this.contextBuilder = contextBuilder;
+    constructor(engine, contextBuilderCore, clientCore, postProcessor, outputChannel) {
+        this.engine = engine;
+        this.contextBuilderCore = contextBuilderCore;
+        this.clientCore = clientCore;
         this.postProcessor = postProcessor;
         this.outputChannel = outputChannel;
         this.lastRequestTime = 0;
@@ -51,95 +52,53 @@ class CompletionProvider {
      * 生成补全
      */
     async generateCompletion(document, position, options = {}) {
-        const cfg = vscode.workspace.getConfiguration('localDeepseekCoder');
-        const model = cfg.get('model', 'deepseek-coder:6.7b-instruct');
-        const maxTokens = cfg.get('maxTokens', 160);
-        const timeoutMs = cfg.get('timeoutMs', 15000);
-        const enableIndex = cfg.get('enableIndex', false);
         try {
-            // 构建上下文
-            const context = await this.contextBuilder.buildContext(document, position, {
-                includeRecentEdits: options.includeRecentEdits ?? false,
-                includeSemanticContext: options.includeSemanticContext ?? enableIndex
-            });
-            // 检测场景（代码/注释/字符串）
-            const scene = this.contextBuilder.detectContext(document, position);
-            if (scene === 'comment' || scene === 'string') {
-                // 在注释或字符串中，使用更保守的策略
-                this.outputChannel.appendLine(`[补全] 场景: ${scene}，跳过补全`);
-                return null;
-            }
-            // 生成补全
-            let text;
-            if (options.useStreaming) {
-                let streamedText = '';
-                text = await this.client.generateTextStream({
-                    request: {
-                        model,
-                        prompt: context.prompt,
-                        options: {
-                            num_predict: Math.min(maxTokens, 160),
-                            temperature: 0.1,
-                            top_p: 0.9,
-                            stop: ['\n\n']
-                        }
-                    },
-                    timeoutMs,
-                    cancellationToken: options.cancellationToken,
-                    onChunk: (chunk) => {
-                        streamedText += chunk;
-                    }
-                });
-            }
-            else {
-                text = await this.client.generateText({
-                    request: {
-                        model,
-                        prompt: context.prompt,
-                        options: {
-                            num_predict: Math.min(maxTokens, 160),
-                            temperature: 0.1,
-                            top_p: 0.9,
-                            stop: ['\n\n']
-                        }
-                    },
-                    timeoutMs,
-                    cancellationToken: options.cancellationToken
-                });
-            }
-            // 后处理
-            const processed = this.postProcessor.process(text, context.prefix, {
-                maxLines: 3,
-                fixIndentation: true,
-                fixBrackets: true,
-                removeDuplicates: true
-            });
-            // 质量评估
-            const quality = this.postProcessor.evaluateQuality(processed, context.prefix);
-            if (quality.shouldRetry && !options.cancellationToken?.isCancellationRequested) {
-                // 质量不佳，重试一次
-                this.outputChannel.appendLine(`[补全] 质量分数: ${quality.score.toFixed(2)}，重试中...`);
-                const retryText = await this.client.generateText({
-                    request: {
-                        model,
-                        prompt: context.prompt,
-                        options: {
-                            num_predict: Math.min(maxTokens, 160),
-                            temperature: 0.2, // 稍微提高温度
-                            top_p: 0.9,
-                            stop: ['\n\n']
-                        }
-                    },
-                    timeoutMs: timeoutMs * 0.8, // 缩短超时
-                    cancellationToken: options.cancellationToken
-                });
-                const retryProcessed = this.postProcessor.process(retryText, context.prefix);
-                const retryQuality = this.postProcessor.evaluateQuality(retryProcessed, context.prefix);
-                if (retryQuality.score > quality.score) {
-                    return retryProcessed.trim() || null;
+            const cfg = vscode.workspace.getConfiguration('localDeepseekCoder');
+            const model = cfg.get('model', 'deepseek-coder:6.7b-instruct');
+            const endpoint = cfg.get('ollamaEndpoint', 'http://127.0.0.1:11434');
+            const maxTokens = cfg.get('maxTokens', 160);
+            const timeoutMs = cfg.get('timeoutMs', 15000);
+            const maxConcurrent = cfg.get('maxConcurrent', 1);
+            const enableIndex = cfg.get('enableIndex', false);
+            const indexCandidateLimit = cfg.get('indexCandidateLimit', 2000);
+            const indexPrefixLength = cfg.get('indexPrefixLength', 8);
+            const maxIndexFileSizeKB = cfg.get('maxIndexFileSizeKB', 500);
+            const config = {
+                endpoint,
+                model,
+                maxTokens,
+                timeoutMs,
+                maxConcurrent,
+                enableIndex,
+                indexCandidateLimit,
+                indexPrefixLength,
+                maxIndexFileSizeKB
+            };
+            // 同步并发设置到 Core 客户端
+            this.clientCore.setMaxConcurrent(maxConcurrent);
+            const snapshot = {
+                uri: document.uri.toString(),
+                languageId: document.languageId,
+                text: document.getText()
+            };
+            const cursor = {
+                line: position.line,
+                character: position.character
+            };
+            const result = await this.engine.complete({
+                doc: snapshot,
+                cursor,
+                config,
+                options: {
+                    useStreaming: options.useStreaming,
+                    includeRecentEdits: options.includeRecentEdits,
+                    includeSemanticContext: options.includeSemanticContext ?? enableIndex
                 }
+            });
+            if (result.debug?.scene === 'comment' || result.debug?.scene === 'string') {
+                this.outputChannel.appendLine(`[补全] 场景: ${result.debug.scene}，跳过补全`);
             }
-            return processed.trim() || null;
+            return result.insertText;
         }
         catch (e) {
             if (e instanceof Error && (e.name === 'AbortError' || e.message.includes('aborted'))) {

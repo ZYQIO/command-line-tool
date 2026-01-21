@@ -36,9 +36,6 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.activate = activate;
 exports.deactivate = deactivate;
 const vscode = __importStar(require("vscode"));
-const ollamaClient_1 = require("./ollamaClient");
-const contextBuilder_1 = require("./contextBuilder");
-const postProcessor_1 = require("./postProcessor");
 const completionProvider_1 = require("./completionProvider");
 const embeddingService_1 = require("./indexer/embeddingService");
 const indexer_1 = require("./indexer/indexer");
@@ -74,13 +71,21 @@ async function activate(context) {
     const candidateLimit = cfg.get('indexCandidateLimit', 2000);
     const prefixLength = cfg.get('indexPrefixLength', 8);
     const maxFileSizeKB = cfg.get('maxIndexFileSizeKB', 500);
-    // 初始化客户端
-    const client = new ollamaClient_1.OllamaClient(endpoint, maxConcurrent);
-    // 初始化组件
-    const contextBuilder = new contextBuilder_1.ContextBuilder();
-    const postProcessor = new postProcessor_1.PostProcessor();
-    const completionProvider = new completionProvider_1.CompletionProvider(client, contextBuilder, postProcessor, output);
-    context.subscriptions.push(contextBuilder);
+    // 初始化 Core 客户端和组件
+    const { OllamaClientCore } = await Promise.resolve().then(() => __importStar(require('./core/ollamaClientCore')));
+    const { ContextBuilderCore } = await Promise.resolve().then(() => __importStar(require('./core/contextBuilderCore')));
+    const { PostProcessor } = await Promise.resolve().then(() => __importStar(require('./core/postProcessor')));
+    const { CompletionEngine } = await Promise.resolve().then(() => __importStar(require('./core/completionEngine')));
+    const clientCore = new OllamaClientCore(endpoint, maxConcurrent);
+    const contextBuilderCore = new ContextBuilderCore();
+    const postProcessor = new PostProcessor();
+    const engine = new CompletionEngine({
+        client: clientCore,
+        contextBuilder: contextBuilderCore,
+        postProcessor,
+        log: (msg) => output.appendLine(msg)
+    });
+    const completionProvider = new completionProvider_1.CompletionProvider(engine, contextBuilderCore, clientCore, postProcessor, output);
     async function refreshIndexer(reason) {
         const newCfg = vscode.workspace.getConfiguration('localDeepseekCoder');
         const enabled = newCfg.get('enableIndex', false);
@@ -106,14 +111,22 @@ async function activate(context) {
         if (!indexer) {
             try {
                 output.appendLine(`[索引] 启用索引器（reason=${reason}，embedModel=${embed}）`);
-                const embeddingService = new embeddingService_1.EmbeddingService(client, embed);
+                const embeddingService = new embeddingService_1.EmbeddingService({
+                    generateEmbedding: (args) => clientCore.generateEmbedding({
+                        request: {
+                            model: embed,
+                            prompt: args.text
+                        },
+                        timeoutMs: args.timeoutMs
+                    })
+                }, embed);
                 indexer = new indexer_1.Indexer(workspaceRoot, embeddingService, output, {
                     candidateLimit: newCandidateLimit,
                     prefixLength: newPrefixLength,
                     maxFileSizeKB: newMaxFileSizeKB
                 });
                 await indexer.initialize();
-                contextBuilder.setIndexer({
+                contextBuilderCore.setIndexer({
                     search: (query, topK) => indexer.search(query, topK)
                 });
                 settingsPanel_1.SettingsPanel.updateIndexerForCurrent(indexer);
@@ -206,13 +219,13 @@ async function activate(context) {
     context.subscriptions.push(disposable);
     output.appendLine(`[注册] Inline Completion Provider 已注册`);
     // 注册命令
-    registerCommands(context, output, client, completionProvider);
+    registerCommands(context, output, completionProvider);
     // 监听配置变更
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
         if (e.affectsConfiguration('localDeepseekCoder')) {
             const newCfg = vscode.workspace.getConfiguration('localDeepseekCoder');
             const newMaxConcurrent = newCfg.get('maxConcurrent', 1);
-            client.setMaxConcurrent(newMaxConcurrent);
+            clientCore.setMaxConcurrent(newMaxConcurrent);
             output.appendLine(`[配置] 最大并发数已更新: ${newMaxConcurrent}`);
             if (e.affectsConfiguration('localDeepseekCoder.enableIndex') ||
                 e.affectsConfiguration('localDeepseekCoder.embedModel') ||
@@ -234,7 +247,7 @@ function updateStatusBar(status, model) {
     statusBarItem.text = `${statusText} DeepSeek ${modelName}`;
     statusBarItem.tooltip = `Local DeepSeek Coder - ${model}\n状态: ${status === 'ready' ? '就绪' : status === 'generating' ? '生成中' : '错误'}`;
 }
-function registerCommands(context, output, client, completionProvider) {
+function registerCommands(context, output, completionProvider) {
     // 测试命令
     const testCommand = vscode.commands.registerCommand('localDeepseekCoder.test', () => {
         output.show();
@@ -253,7 +266,8 @@ function registerCommands(context, output, client, completionProvider) {
         const timeoutMs = cfg.get('timeoutMs', 8000);
         output.appendLine(`[测试] Endpoint: ${endpoint}`);
         output.appendLine(`[测试] Model: ${model}`);
-        const testClient = new ollamaClient_1.OllamaClient(endpoint);
+        const { OllamaClientCore } = await Promise.resolve().then(() => __importStar(require('./core/ollamaClientCore')));
+        const testClient = new OllamaClientCore(endpoint);
         const testPrompt = `你是一个代码补全引擎。只输出代码，不要解释。
 语言：TypeScript
 光标前：const arr = [1, 2, 3];
@@ -273,8 +287,7 @@ const doubled = arr.
                         stop: ['```', '\n\n']
                     }
                 },
-                timeoutMs: timeoutMs * 2,
-                cancellationToken: undefined
+                timeoutMs: timeoutMs * 2
             });
             const duration = Date.now() - startTime;
             output.appendLine(`[测试] ✅ 请求成功！响应时间: ${duration}ms`);

@@ -1,0 +1,334 @@
+import * as path from 'path';
+import * as fs from 'fs';
+import type { CodeChunk, SearchResult, VectorStore } from './types';
+import { EmbeddingServiceCore } from './embeddingServiceCore';
+
+import initSqlJs from 'sql.js';
+import type { Database, SqlJsStatic } from 'sql.js';
+
+/**
+ * SQLite 向量存储（Core，基于 sql.js / WASM）
+ */
+export class SqliteVectorStoreCore implements VectorStore {
+  private db!: Database;
+  private SQL!: SqlJsStatic;
+  private dbFile: string;
+  private candidateLimit: number;
+  private prefixLength: number;
+
+  private constructor(
+    private workspaceRoot: string,
+    private embeddingService: EmbeddingServiceCore,
+    opts?: { candidateLimit?: number; prefixLength?: number }
+  ) {
+    this.candidateLimit = opts?.candidateLimit ?? 2000;
+    this.prefixLength = opts?.prefixLength ?? 8;
+    const vscodeDir = path.join(workspaceRoot, '.vscode');
+    if (!fs.existsSync(vscodeDir)) {
+      fs.mkdirSync(vscodeDir, { recursive: true });
+    }
+    this.dbFile = path.join(vscodeDir, 'deepseek-index.sqlite');
+  }
+
+  static async create(
+    workspaceRoot: string,
+    embeddingService: EmbeddingServiceCore,
+    opts?: { candidateLimit?: number; prefixLength?: number }
+  ): Promise<SqliteVectorStoreCore> {
+    const store = new SqliteVectorStoreCore(workspaceRoot, embeddingService, opts);
+    await store.init();
+    return store;
+  }
+
+  private async init() {
+    this.SQL = await initSqlJs({
+      locateFile: (file: string) => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const dist = path.dirname(require.resolve('sql.js/dist/sql-wasm.js'));
+        return path.join(dist, file);
+      }
+    });
+
+    if (fs.existsSync(this.dbFile)) {
+      const buf = fs.readFileSync(this.dbFile);
+      this.db = new this.SQL.Database(buf);
+    } else {
+      this.db = new this.SQL.Database();
+    }
+
+    this.migrate();
+    await this.migrateSignaturesIfMissing();
+  }
+
+  private migrate() {
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS chunks (
+        id TEXT PRIMARY KEY,
+        file TEXT NOT NULL,
+        fileHash TEXT,
+        content TEXT NOT NULL,
+        startLine INTEGER NOT NULL,
+        endLine INTEGER NOT NULL,
+        language TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        embedding TEXT,
+        sig1 TEXT,
+        sig2 TEXT,
+        sig1p TEXT,
+        sig2p TEXT
+      );
+    `);
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file);`);
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_chunks_filehash ON chunks(file, fileHash);`);
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_chunks_sig1p ON chunks(sig1p);`);
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_chunks_sig2p ON chunks(sig2p);`);
+  }
+
+  private persist() {
+    const data = this.db.export();
+    fs.writeFileSync(this.dbFile, Buffer.from(data));
+  }
+
+  async addChunk(chunk: CodeChunk): Promise<void> {
+    if (!chunk.embedding || chunk.embedding.length === 0) {
+      chunk.embedding = await this.embeddingService.generateEmbedding(chunk.content);
+    }
+    this.upsertChunks([chunk]);
+  }
+
+  async addChunks(chunks: CodeChunk[]): Promise<void> {
+    const contents = chunks.map(c => c.content);
+    const embeddings = await this.embeddingService.generateEmbeddings(contents);
+    for (let i = 0; i < chunks.length; i++) {
+      if (!chunks[i].embedding || chunks[i].embedding!.length === 0) {
+        chunks[i].embedding = embeddings[i];
+      }
+    }
+    this.upsertChunks(chunks);
+  }
+
+  async updateChunk(chunk: CodeChunk): Promise<void> {
+    if (!chunk.embedding || chunk.embedding.length === 0) {
+      chunk.embedding = await this.embeddingService.generateEmbedding(chunk.content);
+    }
+    this.upsertChunks([chunk]);
+  }
+
+  private upsertChunks(chunks: CodeChunk[]) {
+    this.db.run('BEGIN;');
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO chunks (id, file, fileHash, content, startLine, endLine, language, timestamp, embedding, sig1, sig2, sig1p, sig2p)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          file=excluded.file,
+          fileHash=excluded.fileHash,
+          content=excluded.content,
+          startLine=excluded.startLine,
+          endLine=excluded.endLine,
+          language=excluded.language,
+          timestamp=excluded.timestamp,
+          embedding=excluded.embedding,
+          sig1=excluded.sig1,
+          sig2=excluded.sig2,
+          sig1p=excluded.sig1p,
+          sig2p=excluded.sig2p;
+      `);
+
+      for (const c of chunks) {
+        const emb = c.embedding ?? [];
+        const sig1 = emb.length ? this.simhashHex(emb, 1) : null;
+        const sig2 = emb.length ? this.simhashHex(emb, 2) : null;
+        const sig1p = sig1 ? sig1.slice(0, 8) : null;
+        const sig2p = sig2 ? sig2.slice(0, 8) : null;
+        stmt.run([
+          c.id,
+          c.file,
+          c.fileHash ?? null,
+          c.content,
+          c.startLine,
+          c.endLine,
+          c.language,
+          c.timestamp,
+          c.embedding ? JSON.stringify(c.embedding) : null,
+          sig1,
+          sig2,
+          sig1p,
+          sig2p
+        ]);
+      }
+      stmt.free();
+      this.db.run('COMMIT;');
+    } catch (e) {
+      this.db.run('ROLLBACK;');
+      throw e;
+    } finally {
+      this.persist();
+    }
+  }
+
+  async deleteChunk(id: string): Promise<void> {
+    this.db.run('DELETE FROM chunks WHERE id = ?;', [id]);
+    this.persist();
+  }
+
+  async deleteFileChunks(file: string): Promise<void> {
+    this.db.run('DELETE FROM chunks WHERE file = ?;', [file]);
+    this.persist();
+  }
+
+  async search(queryEmbedding: number[], topK: number): Promise<SearchResult[]> {
+    const results: SearchResult[] = [];
+
+    const qSig1 = this.simhashHex(queryEmbedding, 1);
+    const qSig2 = this.simhashHex(queryEmbedding, 2);
+    const qP1 = qSig1.slice(0, this.prefixLength);
+    const qP2 = qSig2.slice(0, this.prefixLength);
+    const stmt = this.db.prepare(
+      'SELECT id, file, fileHash, content, startLine, endLine, language, timestamp, embedding FROM chunks WHERE sig1p = ? OR sig2p = ? LIMIT ?;'
+    );
+    try {
+      stmt.bind([qP1, qP2, this.candidateLimit]);
+      while (stmt.step()) {
+        const row = stmt.getAsObject() as any;
+        const embStr = row.embedding as string | null;
+        if (!embStr) continue;
+        let emb: number[];
+        try {
+          emb = JSON.parse(embStr);
+        } catch {
+          continue;
+        }
+        const score = this.embeddingService.cosineSimilarity(queryEmbedding, emb);
+        results.push({
+          chunk: {
+            id: row.id,
+            file: row.file,
+            fileHash: row.fileHash ?? undefined,
+            content: row.content,
+            startLine: row.startLine,
+            endLine: row.endLine,
+            language: row.language,
+            timestamp: row.timestamp,
+            embedding: emb
+          },
+          score
+        });
+      }
+    } finally {
+      stmt.free();
+    }
+
+    results.sort((a, b) => b.score - a.score);
+    return results.slice(0, topK);
+  }
+
+  async clear(): Promise<void> {
+    this.db.run('DELETE FROM chunks;');
+    this.persist();
+  }
+
+  async getStats(): Promise<{ totalChunks: number; totalFiles: number }> {
+    const chunkRes = this.db.exec('SELECT COUNT(1) AS c FROM chunks;');
+    const fileRes = this.db.exec('SELECT COUNT(DISTINCT file) AS f FROM chunks;');
+    const totalChunks = (chunkRes[0]?.values?.[0]?.[0] as number) ?? 0;
+    const totalFiles = (fileRes[0]?.values?.[0]?.[0] as number) ?? 0;
+    return { totalChunks, totalFiles };
+  }
+
+  async hasFileHash(file: string, hash: string): Promise<boolean> {
+    const res = this.db.exec('SELECT 1 FROM chunks WHERE file = ? AND fileHash = ? LIMIT 1;', [file, hash]);
+    return (res[0]?.values?.length ?? 0) > 0;
+  }
+
+  private async migrateSignaturesIfMissing() {
+    const missing = this.db.exec('SELECT COUNT(1) AS c FROM chunks WHERE sig1 IS NULL OR sig2 IS NULL;');
+    const cnt = (missing[0]?.values?.[0]?.[0] as number) ?? 0;
+    if (cnt === 0) return;
+
+    const stmt = this.db.prepare('SELECT id, embedding FROM chunks WHERE sig1 IS NULL OR sig2 IS NULL;');
+    const updates: Array<{ id: string; sig1: string; sig2: string; sig1p: string; sig2p: string }> = [];
+    try {
+      while (stmt.step()) {
+        const row = stmt.getAsObject() as any;
+        const embStr = row.embedding as string | null;
+        if (!embStr) continue;
+        let emb: number[];
+        try {
+          emb = JSON.parse(embStr);
+        } catch {
+          continue;
+        }
+        const sig1 = this.simhashHex(emb, 1);
+        const sig2 = this.simhashHex(emb, 2);
+        updates.push({
+          id: row.id,
+          sig1,
+          sig2,
+          sig1p: sig1.slice(0, this.prefixLength),
+          sig2p: sig2.slice(0, this.prefixLength)
+        });
+      }
+    } finally {
+      stmt.free();
+    }
+
+    if (updates.length === 0) return;
+
+    this.db.run('BEGIN;');
+    try {
+      const up = this.db.prepare('UPDATE chunks SET sig1=?, sig2=?, sig1p=?, sig2p=? WHERE id=?;');
+      for (const u of updates) {
+        up.run([u.sig1, u.sig2, u.sig1p, u.sig2p, u.id]);
+      }
+      up.free();
+      this.db.run('COMMIT;');
+    } catch (e) {
+      this.db.run('ROLLBACK;');
+      throw e;
+    } finally {
+      this.persist();
+    }
+  }
+
+  private simhashHex(vec: number[], seed: number): string {
+    const acc = new Float64Array(64);
+    for (let i = 0; i < vec.length; i++) {
+      const v = vec[i];
+      if (!v) continue;
+      const h = this.fnv1a32((seed * 1000003) ^ i);
+      for (let b = 0; b < 64; b++) {
+        const two = (this.rotl32(h, b & 31) >>> ((b * 2) & 30)) & 3;
+        acc[b] += (two < 2 ? 1 : -1) * v;
+      }
+    }
+    let hi = 0n;
+    let lo = 0n;
+    for (let b = 0; b < 64; b++) {
+      const bit = acc[b] >= 0 ? 1n : 0n;
+      if (b < 32) {
+        lo |= bit << BigInt(b);
+      } else {
+        hi |= bit << BigInt(b - 32);
+      }
+    }
+    const hexHi = hi.toString(16).padStart(8, '0');
+    const hexLo = lo.toString(16).padStart(8, '0');
+    return `${hexHi}${hexLo}`;
+  }
+
+  private fnv1a32(x: number): number {
+    let h = 0x811c9dc5;
+    for (let k = 0; k < 4; k++) {
+      const byte = (x >>> (k * 8)) & 0xff;
+      h ^= byte;
+      h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+  }
+
+  private rotl32(x: number, r: number): number {
+    return ((x << r) | (x >>> (32 - r))) >>> 0;
+  }
+}
+
