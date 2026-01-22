@@ -60,23 +60,37 @@ function computeContextKey(doc, pos) {
     }
 }
 function getCachedInlineResult(doc, pos) {
-    const key = makeInlineCacheKey(doc, pos);
-    const entry = inlineResultCache.get(key);
+    // 先尝试精确匹配
+    const exactKey = makeInlineCacheKey(doc, pos);
+    let entry = inlineResultCache.get(exactKey);
+    // 如果精确匹配失败，尝试相似位置匹配（同一行，列号相差不超过 3）
+    if (!entry) {
+        const currentCtx = computeContextKey(doc, pos);
+        for (const [key, cached] of inlineResultCache.entries()) {
+            if (cached.docUri === doc.uri.toString() &&
+                cached.line === pos.line &&
+                Math.abs(cached.character - pos.character) <= 3 &&
+                cached.contextKey === currentCtx) {
+                entry = cached;
+                break;
+            }
+        }
+    }
     if (!entry)
         return null;
     const expired = Date.now() - entry.createdAt > INLINE_CACHE_TTL_MS;
     if (expired) {
-        inlineResultCache.delete(key);
+        inlineResultCache.delete(exactKey);
         return null;
     }
     // 只有当当前上下文一致时才复用
     const ctx = computeContextKey(doc, pos);
     if (ctx !== entry.contextKey) {
-        inlineResultCache.delete(key);
+        inlineResultCache.delete(exactKey);
         return null;
     }
     // 命中后立即删除，避免重复触发/闪烁
-    inlineResultCache.delete(key);
+    inlineResultCache.delete(exactKey);
     return entry.insertText;
 }
 async function activate(context) {
@@ -209,13 +223,25 @@ async function activate(context) {
     ];
     const provider = {
         async provideInlineCompletionItems(document, position, context, token) {
-            output.appendLine(`[inline补全] 提供函数被调用: file=${document.fileName}, scheme=${document.uri.scheme}, line=${position.line + 1}, col=${position.character}, triggerKind=${context.triggerKind}`);
+            // 减少日志输出（仅在调试时启用）
+            // output.appendLine(
+            //   `[inline补全] 提供函数被调用: file=${document.fileName}, scheme=${document.uri.scheme}, line=${position.line + 1}, col=${position.character}, triggerKind=${context.triggerKind}`
+            // );
+            // 记录输入时间（用于检测用户是否停止输入，优化去抖策略）
+            completionProvider.recordInput();
             // 先尝试返回缓存结果（用于“结果已生成但未展示”的场景）
-            const cached = getCachedInlineResult(document, position);
-            if (cached) {
+            // 注意：getCachedInlineResult 会删除缓存，所以这里先检查但不删除
+            const cacheKey = makeInlineCacheKey(document, position);
+            const cacheEntry = inlineResultCache.get(cacheKey);
+            const hasValidCache = cacheEntry &&
+                (Date.now() - cacheEntry.createdAt <= INLINE_CACHE_TTL_MS) &&
+                (computeContextKey(document, position) === cacheEntry.contextKey);
+            if (hasValidCache) {
                 output.appendLine('[inline补全] 命中缓存结果，直接返回以抢占展示');
                 const range = new vscode.Range(position, position);
-                return { items: [new vscode.InlineCompletionItem(cached, range)] };
+                // 命中后删除缓存，避免重复触发
+                inlineResultCache.delete(cacheKey);
+                return { items: [new vscode.InlineCompletionItem(cacheEntry.insertText, range)] };
             }
             // 如果补全列表已打开，让列表优先
             const suggestVisible = Boolean(context.selectedCompletionInfo);
@@ -238,20 +264,21 @@ async function activate(context) {
                 output.appendLine(`[inline补全] triggerKind=${context.triggerKind} 非 Automatic/Invoke，跳过`);
                 return;
             }
-            // 检查是否应该触发
-            if (!completionProvider.shouldTrigger(document, position)) {
-                output.appendLine('[inline补全] shouldTrigger=false，跳过');
+            // 检查是否应该触发（如果有缓存，已经在上面返回了，这里不需要再检查缓存）
+            // 如果建议列表打开，传入 suggestVisible=true 以降低去抖要求
+            if (!completionProvider.shouldTrigger(document, position, suggestVisible)) {
+                // output.appendLine('[inline补全] shouldTrigger=false，跳过');
                 return;
             }
             completionProvider.recordRequest();
             updateStatusBar('generating', model);
-            output.appendLine(`[inline补全] 文件: ${document.fileName}, 位置: 行 ${position.line + 1}, 列 ${position.character}`);
-            output.appendLine(`[inline补全] 开始调用 generateCompletion...`);
+            // output.appendLine(`[inline补全] 文件: ${document.fileName}, 位置: 行 ${position.line + 1}, 列 ${position.character}`);
+            // output.appendLine(`[inline补全] 开始调用 generateCompletion...`);
             try {
                 const insertText = await completionProvider.generateCompletion(document, position, {
                     cancellationToken: token
                 });
-                output.appendLine(`[inline补全] generateCompletion 返回: ${insertText ? `有结果(${insertText.length}字符)` : 'null（无结果）'}`);
+                // output.appendLine(`[inline补全] generateCompletion 返回: ${insertText ? `有结果(${insertText.length}字符)` : 'null（无结果）'}`);
                 updateStatusBar('ready', model);
                 if (!insertText) {
                     return;
@@ -260,8 +287,7 @@ async function activate(context) {
                 const completion = new vscode.InlineCompletionItem(insertText, range);
                 let didForceRefresh = false;
                 // 当建议列表打开时，VS Code 往往不会显示 inline ghost text。
-                // 体验优化：不要“当场 hide+trigger 再 return completion”，这样常见的观感是：列表闪一下 -> 关掉 -> 再过一会才出 inline。
-                // 改为：把结果写入短缓存 + 触发一次 inlineSuggest，让下一次 provider 调用命中缓存并“秒回”，减少抖动与重复触发。
+                // 优化策略：立即关闭建议列表 + 返回 completion + 触发 refresh，争取最快展示
                 if (suggestVisible && forceWhenSuggestVisible && !token.isCancellationRequested) {
                     try {
                         const active = vscode.window.activeTextEditor;
@@ -269,6 +295,9 @@ async function activate(context) {
                         const samePos = active?.selection.active.line === position.line &&
                             active?.selection.active.character === position.character;
                         if (sameDoc && samePos) {
+                            // 立即关闭建议列表（不等待）
+                            void vscode.commands.executeCommand('hideSuggestWidget');
+                            // 缓存结果（用于后续快速刷新）
                             const cacheKey = makeInlineCacheKey(document, position);
                             inlineResultCache.set(cacheKey, {
                                 insertText,
@@ -278,12 +307,10 @@ async function activate(context) {
                                 character: position.character,
                                 contextKey: computeContextKey(document, position)
                             });
-                            output.appendLine('[inline补全] suggest widget 打开：已缓存结果，触发 inlineSuggest 以用缓存“秒回”显示');
-                            didForceRefresh = true;
-                            // 先关列表，再触发 inline（不 await trigger，避免卡顿；缓存命中会很快）
-                            void vscode.commands.executeCommand('hideSuggestWidget');
+                            // 立即触发 inline suggest（不 await，避免阻塞）
                             void vscode.commands.executeCommand('editor.action.inlineSuggest.trigger');
-                            // 不再提前 return，继续把本轮 completion 也返回给 VS Code，争取“立刻展示” + “下一轮命中缓存兜底”
+                            didForceRefresh = true;
+                            output.appendLine('[inline补全] suggest widget 打开：已关闭列表并触发 inline，同时返回 completion');
                         }
                     }
                     catch (e) {

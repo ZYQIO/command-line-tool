@@ -46,12 +46,39 @@ class CompletionProvider {
         this.postProcessor = postProcessor;
         this.outputChannel = outputChannel;
         this.lastRequestTime = 0;
-        this.DEBOUNCE_MS = 0;
+        this.DEBOUNCE_MS = 300; // 降低去抖时间到 300ms，提升响应速度
+        this.pendingRequests = new Map(); // 请求去重：相同位置只发起一次请求
+        this.lastInputTime = 0; // 记录最后一次输入时间
     }
     /**
-     * 生成补全
+     * 生成补全（带请求去重）
      */
     async generateCompletion(document, position, options = {}) {
+        // 请求去重：如果相同位置已有请求在进行，复用该请求
+        const requestKey = `${document.uri.toString()}:${position.line}:${position.character}`;
+        const pending = this.pendingRequests.get(requestKey);
+        if (pending) {
+            this.outputChannel.appendLine(`[补全] 检测到相同位置的请求正在进行，复用中...`);
+            return pending;
+        }
+        // 创建新请求
+        const requestPromise = this._doGenerateCompletion(document, position, options);
+        this.pendingRequests.set(requestKey, requestPromise);
+        try {
+            const result = await requestPromise;
+            return result;
+        }
+        finally {
+            // 请求完成后清理（延迟清理，给后续相同位置的请求一点复用窗口）
+            setTimeout(() => {
+                this.pendingRequests.delete(requestKey);
+            }, 100);
+        }
+    }
+    /**
+     * 实际执行补全生成
+     */
+    async _doGenerateCompletion(document, position, options = {}) {
         try {
             const cfg = vscode.workspace.getConfiguration('localDeepseekCoder');
             const model = cfg.get('model', 'deepseek-coder:6.7b-instruct');
@@ -85,7 +112,7 @@ class CompletionProvider {
                 line: position.line,
                 character: position.character
             };
-            this.outputChannel.appendLine(`[补全] 开始调用 engine.complete，模型: ${model}, endpoint: ${endpoint}`);
+            // this.outputChannel.appendLine(`[补全] 开始调用 engine.complete，模型: ${model}, endpoint: ${endpoint}`);
             const result = await this.engine.complete({
                 doc: snapshot,
                 cursor,
@@ -96,7 +123,7 @@ class CompletionProvider {
                     includeSemanticContext: options.includeSemanticContext ?? enableIndex
                 }
             });
-            this.outputChannel.appendLine(`[补全] engine.complete 返回，场景: ${result.debug?.scene || 'unknown'}, insertText: ${result.insertText ? `${result.insertText.length}字符` : 'null'}`);
+            // this.outputChannel.appendLine(`[补全] engine.complete 返回，场景: ${result.debug?.scene || 'unknown'}, insertText: ${result.insertText ? `${result.insertText.length}字符` : 'null'}`);
             if (result.debug?.scene === 'comment' || result.debug?.scene === 'string') {
                 this.outputChannel.appendLine(`[补全] 场景: ${result.debug.scene}，跳过补全`);
             }
@@ -115,12 +142,19 @@ class CompletionProvider {
         }
     }
     /**
-     * 检查是否应该触发补全（debounce + 触发字符检查）
+     * 检查是否应该触发补全（智能去抖：停止输入后立即触发）
      */
-    shouldTrigger(document, position) {
-        // Debounce 检查
+    shouldTrigger(document, position, suggestVisible = false) {
         const now = Date.now();
-        if (now - this.lastRequestTime < this.DEBOUNCE_MS) {
+        // 如果建议列表打开，降低去抖要求（更积极触发）
+        const debounceMs = suggestVisible ? 150 : this.DEBOUNCE_MS;
+        // 如果用户停止输入超过 200ms，立即触发（不需要等待完整去抖时间）
+        const timeSinceLastInput = now - this.lastInputTime;
+        if (timeSinceLastInput > 200 && timeSinceLastInput < 2000) {
+            return true;
+        }
+        // 标准去抖检查：距离上次请求至少 debounceMs
+        if (now - this.lastRequestTime < debounceMs) {
             return false;
         }
         // 检查当前行是否为空
@@ -129,7 +163,6 @@ class CompletionProvider {
             return false;
         }
         // 触发策略简化为：只要不是空行且通过 debounce，就允许触发
-        // 之前的“触发符号检测”在多种场景下误拒绝，导致 shouldTrigger=false。
         return true;
     }
     /**
@@ -137,6 +170,12 @@ class CompletionProvider {
      */
     recordRequest() {
         this.lastRequestTime = Date.now();
+    }
+    /**
+     * 记录输入时间（用于检测用户是否停止输入）
+     */
+    recordInput() {
+        this.lastInputTime = Date.now();
     }
 }
 exports.CompletionProvider = CompletionProvider;
