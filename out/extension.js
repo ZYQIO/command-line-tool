@@ -246,10 +246,12 @@ async function activate(context) {
             completionProvider.recordRequest();
             updateStatusBar('generating', model);
             output.appendLine(`[inline补全] 文件: ${document.fileName}, 位置: 行 ${position.line + 1}, 列 ${position.character}`);
+            output.appendLine(`[inline补全] 开始调用 generateCompletion...`);
             try {
                 const insertText = await completionProvider.generateCompletion(document, position, {
                     cancellationToken: token
                 });
+                output.appendLine(`[inline补全] generateCompletion 返回: ${insertText ? `有结果(${insertText.length}字符)` : 'null（无结果）'}`);
                 updateStatusBar('ready', model);
                 if (!insertText) {
                     return;
@@ -281,8 +283,7 @@ async function activate(context) {
                             // 先关列表，再触发 inline（不 await trigger，避免卡顿；缓存命中会很快）
                             void vscode.commands.executeCommand('hideSuggestWidget');
                             void vscode.commands.executeCommand('editor.action.inlineSuggest.trigger');
-                            // 当前这一轮直接返回 completion 往往也不展示；让下一轮命中缓存更稳定
-                            return;
+                            // 不再提前 return，继续把本轮 completion 也返回给 VS Code，争取“立刻展示” + “下一轮命中缓存兜底”
                         }
                     }
                     catch (e) {

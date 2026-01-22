@@ -46,7 +46,7 @@ class CompletionProvider {
         this.postProcessor = postProcessor;
         this.outputChannel = outputChannel;
         this.lastRequestTime = 0;
-        this.DEBOUNCE_MS = 300;
+        this.DEBOUNCE_MS = 0;
     }
     /**
      * 生成补全
@@ -85,6 +85,7 @@ class CompletionProvider {
                 line: position.line,
                 character: position.character
             };
+            this.outputChannel.appendLine(`[补全] 开始调用 engine.complete，模型: ${model}, endpoint: ${endpoint}`);
             const result = await this.engine.complete({
                 doc: snapshot,
                 cursor,
@@ -95,6 +96,7 @@ class CompletionProvider {
                     includeSemanticContext: options.includeSemanticContext ?? enableIndex
                 }
             });
+            this.outputChannel.appendLine(`[补全] engine.complete 返回，场景: ${result.debug?.scene || 'unknown'}, insertText: ${result.insertText ? `${result.insertText.length}字符` : 'null'}`);
             if (result.debug?.scene === 'comment' || result.debug?.scene === 'string') {
                 this.outputChannel.appendLine(`[补全] 场景: ${result.debug.scene}，跳过补全`);
             }
@@ -102,7 +104,12 @@ class CompletionProvider {
         }
         catch (e) {
             if (e instanceof Error && (e.name === 'AbortError' || e.message.includes('aborted'))) {
+                this.outputChannel.appendLine(`[补全] 请求被取消: ${e.message}`);
                 return null; // 取消操作，静默返回
+            }
+            this.outputChannel.appendLine(`[补全] 生成补全时出错: ${e instanceof Error ? e.message : String(e)}`);
+            if (e instanceof Error && e.stack) {
+                this.outputChannel.appendLine(`[补全] 错误堆栈: ${e.stack}`);
             }
             throw e;
         }
@@ -121,11 +128,9 @@ class CompletionProvider {
         if (!line.trim()) {
             return false;
         }
-        // 检查触发字符
-        const textBeforeCursor = line.slice(0, position.character);
-        const lastNonSpaceChar = textBeforeCursor.trimEnd().slice(-1);
-        const triggerChars = ['.', '(', '=', ',', ':', '>', '{', '['];
-        return triggerChars.includes(lastNonSpaceChar);
+        // 触发策略简化为：只要不是空行且通过 debounce，就允许触发
+        // 之前的“触发符号检测”在多种场景下误拒绝，导致 shouldTrigger=false。
+        return true;
     }
     /**
      * 记录请求时间（用于 debounce）
