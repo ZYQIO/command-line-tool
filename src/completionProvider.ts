@@ -23,7 +23,7 @@ export class CompletionProvider {
   ) {}
 
   /**
-   * 生成补全（带请求去重）
+   * 生成补全（自动触发用，带请求去重和去抖）
    */
   async generateCompletion(
     document: vscode.TextDocument,
@@ -51,10 +51,67 @@ export class CompletionProvider {
       const result = await requestPromise;
       return result;
     } finally {
-      // 请求完成后清理（延迟清理，给后续相同位置的请求一点复用窗口）
-      setTimeout(() => {
-        this.pendingRequests.delete(requestKey);
-      }, 100);
+      // 请求完成后立即清理（不再延迟，避免阻塞新请求）
+      this.pendingRequests.delete(requestKey);
+    }
+  }
+
+  /**
+   * 手动触发补全（独立逻辑，不受自动补全优化影响）
+   * 特点：
+   * - 不经过去抖检查
+   * - 不经过请求去重（每次手动触发都执行）
+   * - 直接调用核心生成逻辑
+   * - 确保稳定可靠，不受自动补全的优化策略影响
+   * - 临时提高并发数，确保不被自动补全阻塞
+   * - 增加详细日志，便于调试
+   */
+  async generateCompletionManual(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    options: {
+      useStreaming?: boolean;
+      includeRecentEdits?: boolean;
+      includeSemanticContext?: boolean;
+      cancellationToken?: vscode.CancellationToken;
+    } = {}
+  ): Promise<string | null> {
+    this.outputChannel.appendLine(`[命令补全] 开始生成补全，位置: 行 ${position.line + 1}, 列 ${position.character}`);
+    
+    // 临时提高并发数，确保手动补全不被自动补全阻塞
+    const cfg = vscode.workspace.getConfiguration('localDeepseekCoder');
+    const originalMaxConcurrent = cfg.get<number>('maxConcurrent', 1);
+    const manualMaxConcurrent = Math.max(originalMaxConcurrent, 2); // 至少为 2，确保手动补全可以并行
+    
+    if (manualMaxConcurrent > originalMaxConcurrent) {
+      this.outputChannel.appendLine(`[命令补全] 临时提高并发数: ${originalMaxConcurrent} -> ${manualMaxConcurrent}，确保不被阻塞`);
+      this.clientCore.setMaxConcurrent(manualMaxConcurrent);
+    }
+    
+    try {
+      // 直接调用核心生成逻辑，不经过自动补全的优化（去抖、去重等）
+      const result = await this._doGenerateCompletion(document, position, options);
+      
+      if (result) {
+        this.outputChannel.appendLine(`[命令补全] 补全生成成功，长度: ${result.length} 字符`);
+      } else {
+        this.outputChannel.appendLine(`[命令补全] 补全生成返回 null（可能被取消或场景不匹配）`);
+      }
+      
+      return result;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.outputChannel.appendLine(`[命令补全] 生成补全时出错: ${msg}`);
+      if (e instanceof Error && e.stack) {
+        this.outputChannel.appendLine(`[命令补全] 错误堆栈: ${e.stack}`);
+      }
+      throw e;
+    } finally {
+      // 恢复原始并发数
+      if (manualMaxConcurrent > originalMaxConcurrent) {
+        this.clientCore.setMaxConcurrent(originalMaxConcurrent);
+        this.outputChannel.appendLine(`[命令补全] 恢复并发数: ${manualMaxConcurrent} -> ${originalMaxConcurrent}`);
+      }
     }
   }
 
@@ -109,7 +166,15 @@ export class CompletionProvider {
         character: position.character
       };
 
-      // this.outputChannel.appendLine(`[补全] 开始调用 engine.complete，模型: ${model}, endpoint: ${endpoint}`);
+      // 检查是否被取消
+      if (options.cancellationToken?.isCancellationRequested) {
+        this.outputChannel.appendLine(`[补全] 请求在开始前已被取消`);
+        return null;
+      }
+      
+      this.outputChannel.appendLine(`[补全] 开始调用 engine.complete，模型: ${model}, endpoint: ${endpoint}, timeout: ${timeoutMs}ms`);
+      const startTime = Date.now();
+      
       const result = await this.engine.complete({
         doc: snapshot,
         cursor,
@@ -120,6 +185,9 @@ export class CompletionProvider {
           includeSemanticContext: options.includeSemanticContext ?? enableIndex
         }
       });
+      
+      const duration = Date.now() - startTime;
+      this.outputChannel.appendLine(`[补全] engine.complete 完成，耗时: ${duration}ms, 场景: ${result.debug?.scene || 'unknown'}, insertText: ${result.insertText ? `${result.insertText.length}字符` : 'null'}`);
 
       // this.outputChannel.appendLine(`[补全] engine.complete 返回，场景: ${result.debug?.scene || 'unknown'}, insertText: ${result.insertText ? `${result.insertText.length}字符` : 'null'}`);
 

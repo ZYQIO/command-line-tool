@@ -463,7 +463,8 @@ const doubled = arr.
         }, async (progress, cancellationToken) => {
             try {
                 progress.report({ increment: 0, message: '正在请求模型...' });
-                const insertText = await completionProvider.generateCompletion(document, position, {
+                // 使用独立的手动补全方法，不受自动补全优化影响
+                const insertText = await completionProvider.generateCompletionManual(document, position, {
                     cancellationToken
                 });
                 if (cancellationToken.isCancellationRequested) {
