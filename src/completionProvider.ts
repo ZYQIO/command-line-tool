@@ -35,16 +35,24 @@ export class CompletionProvider {
       cancellationToken?: vscode.CancellationToken;
     } = {}
   ): Promise<string | null> {
-    // 请求去重：如果相同位置已有请求在进行，复用该请求
+    // 请求去重：如果相同位置已有请求在进行，检查是否应该复用
     const requestKey = `${document.uri.toString()}:${position.line}:${position.character}`;
     const pending = this.pendingRequests.get(requestKey);
     if (pending) {
-      this.outputChannel.appendLine(`[补全] 检测到相同位置的请求正在进行，复用中...`);
-      return pending;
+      // 检查取消状态：如果用户已经取消或光标已移动，不等待慢请求
+      if (options.cancellationToken?.isCancellationRequested) {
+        this.outputChannel.appendLine(`[补全] 请求已取消，跳过复用慢请求`);
+        return null;
+      }
+      
+      // 对于自动补全，如果已有请求在进行，直接返回 null（避免等待慢请求）
+      // 这样可以让 VS Code 更快地触发下一次补全尝试
+      this.outputChannel.appendLine(`[补全] 检测到相同位置的请求正在进行，自动补全跳过等待（避免阻塞）`);
+      return null;
     }
 
-    // 创建新请求
-    const requestPromise = this._doGenerateCompletion(document, position, options);
+    // 创建新请求，但添加早期取消机制
+    const requestPromise = this._doGenerateCompletionWithEarlyCancel(document, position, options);
     this.pendingRequests.set(requestKey, requestPromise);
 
     try {
@@ -53,6 +61,65 @@ export class CompletionProvider {
     } finally {
       // 请求完成后立即清理（不再延迟，避免阻塞新请求）
       this.pendingRequests.delete(requestKey);
+    }
+  }
+
+  /**
+   * 带早期取消的补全生成（自动补全专用）
+   * 如果请求超过 3 秒，自动取消并返回 null，避免等待过久
+   */
+  private async _doGenerateCompletionWithEarlyCancel(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    options: {
+      useStreaming?: boolean;
+      includeRecentEdits?: boolean;
+      includeSemanticContext?: boolean;
+      cancellationToken?: vscode.CancellationToken;
+    } = {}
+  ): Promise<string | null> {
+    const EARLY_CANCEL_MS = 3000; // 3 秒后自动取消
+    
+    // 创建早期取消的 CancellationTokenSource
+    const earlyCancelSource = new vscode.CancellationTokenSource();
+    const earlyCancelTimeout = setTimeout(() => {
+      earlyCancelSource.cancel();
+      this.outputChannel.appendLine(`[补全] 自动补全请求超过 ${EARLY_CANCEL_MS}ms，自动取消（避免等待过久）`);
+    }, EARLY_CANCEL_MS);
+
+    // 如果原 token 已取消，立即取消早期取消
+    if (options.cancellationToken?.isCancellationRequested) {
+      earlyCancelSource.cancel();
+      clearTimeout(earlyCancelTimeout);
+      return null;
+    }
+
+    // 监听原 token 的取消
+    const sub = options.cancellationToken?.onCancellationRequested(() => {
+      earlyCancelSource.cancel();
+      clearTimeout(earlyCancelTimeout);
+    });
+
+    try {
+      // 使用早期取消 token，但也要检查原 token
+      const result = await this._doGenerateCompletion(document, position, {
+        ...options,
+        cancellationToken: earlyCancelSource.token
+      });
+      
+      clearTimeout(earlyCancelTimeout);
+      sub?.dispose();
+      return result;
+    } catch (e) {
+      clearTimeout(earlyCancelTimeout);
+      sub?.dispose();
+      if (e instanceof Error && (e.name === 'AbortError' || e.message.includes('aborted'))) {
+        this.outputChannel.appendLine(`[补全] 自动补全请求被取消（早期取消或用户取消）`);
+        return null;
+      }
+      throw e;
+    } finally {
+      earlyCancelSource.dispose();
     }
   }
 
