@@ -31,7 +31,9 @@ export class CompletionEngine {
 
     const context = await this.contextBuilder.buildContext(doc, cursor, {
       includeRecentEdits: options?.includeRecentEdits ?? false,
-      includeSemanticContext: options?.includeSemanticContext ?? config.enableIndex
+      includeSemanticContext: options?.includeSemanticContext ?? config.enableIndex,
+      includeWebContext: options?.includeWebContext ?? config.enableWebSearch ?? false,
+      webSearchTopK: config.webSearchTopK ?? 3
     });
 
     const scene = this.contextBuilder.detectContext(

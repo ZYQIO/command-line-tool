@@ -23,7 +23,7 @@ class ContextBuilderCore {
      * 构建完整的上下文
      */
     async buildContext(document, cursor, options = {}) {
-        const { maxPrefixLines = 50, maxSuffixLines = 10, maxPrefixChars = 400, maxSuffixChars = 120, includeRecentEdits = false, includeSemanticContext = false, semanticTopK = 3 } = options;
+        const { maxPrefixLines = 50, maxSuffixLines = 10, maxPrefixChars = 400, maxSuffixChars = 120, includeRecentEdits = false, includeSemanticContext = false, semanticTopK = 3, includeWebContext = false, webSearchTopK = 3 } = options;
         const allLines = document.text.split('\n');
         const startLine = Math.max(0, cursor.line - maxPrefixLines);
         const endLine = Math.min(allLines.length - 1, cursor.line + maxSuffixLines);
@@ -51,12 +51,17 @@ class ContextBuilderCore {
         const semanticSnippets = includeSemanticContext
             ? await this.collectSemanticContext(prefix, language, semanticTopK)
             : [];
+        // 联网搜索：如果启用且本地语义结果不足，则补充网络搜索结果
+        const webSearchResults = includeWebContext && this.webSearchService
+            ? await this.collectWebContext(prefix, language, webSearchTopK, semanticSnippets.length)
+            : [];
         const prompt = this.buildPrompt({
             prefix,
             suffix,
             languageHint,
             recentEdits,
-            semanticSnippets
+            semanticSnippets,
+            webSearchResults
         });
         return {
             prefix,
@@ -65,6 +70,7 @@ class ContextBuilderCore {
             languageHint,
             recentEdits,
             semanticSnippets,
+            webSearchResults,
             prompt
         };
     }
@@ -73,6 +79,12 @@ class ContextBuilderCore {
      */
     setIndexer(indexer) {
         this.indexer = indexer;
+    }
+    /**
+     * 设置联网搜索服务
+     */
+    setWebSearchService(service) {
+        this.webSearchService = service;
     }
     /**
      * 判定当前场景（代码/注释/字符串）
@@ -136,10 +148,69 @@ class ContextBuilderCore {
         }
     }
     /**
+     * 收集联网搜索上下文
+     * @param prefix 光标前的代码
+     * @param language 编程语言
+     * @param topK 返回结果数量
+     * @param localResultCount 本地语义搜索结果数量（如果本地结果充足，可能跳过联网搜索）
+     */
+    async collectWebContext(prefix, language, topK, localResultCount) {
+        if (!this.webSearchService) {
+            return [];
+        }
+        // 如果本地语义结果充足（>= 2），可能不需要联网搜索
+        // 但这里仍然执行，让用户可以选择是否使用
+        if (localResultCount >= 3) {
+            // 可选：跳过联网搜索以提升性能
+            // return [];
+        }
+        try {
+            // 从 prefix 中提取搜索关键词
+            const searchQuery = this.extractSearchQuery(prefix, language);
+            if (!searchQuery || searchQuery.length < 3) {
+                return [];
+            }
+            // 执行联网搜索（带超时保护）
+            const results = await this.webSearchService.search(searchQuery, topK, 5000);
+            return results;
+        }
+        catch (error) {
+            // 联网搜索失败不影响补全流程
+            console.debug('[ContextBuilder] Web search failed:', error);
+            return [];
+        }
+    }
+    /**
+     * 从代码前缀中提取搜索关键词
+     */
+    extractSearchQuery(prefix, language) {
+        // 提取最后几行代码
+        const lines = prefix.split('\n').slice(-5);
+        const lastLines = lines.join(' ').trim();
+        // 提取可能的库名、API 名、函数名等
+        // 简单策略：提取标识符和关键词
+        const identifiers = lastLines.match(/\b[a-zA-Z_][a-zA-Z0-9_.]*\b/g) || [];
+        // 过滤常见关键词
+        const commonKeywords = new Set([
+            'const', 'let', 'var', 'function', 'async', 'await', 'return', 'if', 'else',
+            'import', 'from', 'export', 'class', 'interface', 'type', 'interface'
+        ]);
+        const filtered = identifiers
+            .filter(id => !commonKeywords.has(id))
+            .filter(id => id.length > 2)
+            .slice(-3); // 取最后 3 个标识符
+        if (filtered.length === 0) {
+            return '';
+        }
+        // 组合搜索查询：语言 + 关键词
+        const query = `${language} ${filtered.join(' ')}`;
+        return query;
+    }
+    /**
      * 构建补全提示
      */
     buildPrompt(params) {
-        const { prefix, suffix, languageHint, recentEdits, semanticSnippets } = params;
+        const { prefix, suffix, languageHint, recentEdits, semanticSnippets, webSearchResults } = params;
         const promptLines = [
             'You are a TypeScript/Vue CODE COMPLETION engine.',
             'Output ONLY code tokens to insert at the cursor.',
@@ -155,6 +226,17 @@ class ContextBuilderCore {
             for (const snippet of semanticSnippets.slice(0, 3)) {
                 promptLines.push(`// From ${snippet.file}:${snippet.startLine}`);
                 promptLines.push(snippet.content.slice(0, 200));
+            }
+            promptLines.push('');
+        }
+        if (webSearchResults.length > 0) {
+            promptLines.push('', 'Relevant information from web:');
+            for (const result of webSearchResults.slice(0, 2)) {
+                promptLines.push(`// ${result.title} (${result.url})`);
+                promptLines.push(`// ${result.snippet.slice(0, 150)}`);
+                if (result.content) {
+                    promptLines.push(`// ${result.content.slice(0, 200)}`);
+                }
             }
             promptLines.push('');
         }

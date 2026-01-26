@@ -112,16 +112,36 @@ export async function activate(context: vscode.ExtensionContext) {
   const candidateLimit = cfg.get<number>('indexCandidateLimit', 2000);
   const prefixLength = cfg.get<number>('indexPrefixLength', 8);
   const maxFileSizeKB = cfg.get<number>('maxIndexFileSizeKB', 500);
+  const enableWebSearch = cfg.get<boolean>('enableWebSearch', false);
+  const webSearchEndpoint = cfg.get<string>('webSearchEndpoint', '');
+  const webSearchApiKey = cfg.get<string>('webSearchApiKey', '');
 
   // 初始化 Core 客户端和组件
   const { OllamaClientCore } = await import('./core/ollamaClientCore');
   const { ContextBuilderCore } = await import('./core/contextBuilderCore');
   const { PostProcessor } = await import('./core/postProcessor');
   const { CompletionEngine } = await import('./core/completionEngine');
+  const { DuckDuckGoWebSearchService, HttpWebSearchService } = await import('./core/webSearchService');
 
   const clientCore = new OllamaClientCore(endpoint, maxConcurrent);
   const contextBuilderCore = new ContextBuilderCore();
   const postProcessor = new PostProcessor();
+
+  // 初始化联网搜索服务
+  if (enableWebSearch) {
+    if (webSearchEndpoint) {
+      // 使用 HTTP 服务（如 Skill）
+      const webSearchService = new HttpWebSearchService(webSearchEndpoint, webSearchApiKey || undefined);
+      contextBuilderCore.setWebSearchService(webSearchService);
+      output.appendLine(`[联网搜索] 已启用 HTTP 搜索服务: ${webSearchEndpoint}`);
+    } else {
+      // 使用 DuckDuckGo（默认）
+      const webSearchService = new DuckDuckGoWebSearchService();
+      contextBuilderCore.setWebSearchService(webSearchService);
+      output.appendLine('[联网搜索] 已启用 DuckDuckGo 搜索服务');
+    }
+  }
+
   const engine = new CompletionEngine({
     client: clientCore,
     contextBuilder: contextBuilderCore,
@@ -405,6 +425,32 @@ export async function activate(context: vscode.ExtensionContext) {
         const newMaxConcurrent = newCfg.get<number>('maxConcurrent', 1);
         clientCore.setMaxConcurrent(newMaxConcurrent);
         output.appendLine(`[配置] 最大并发数已更新: ${newMaxConcurrent}`);
+
+        // 处理联网搜索配置变更
+        if (
+          e.affectsConfiguration('localDeepseekCoder.enableWebSearch') ||
+          e.affectsConfiguration('localDeepseekCoder.webSearchEndpoint') ||
+          e.affectsConfiguration('localDeepseekCoder.webSearchApiKey')
+        ) {
+          const newEnableWebSearch = newCfg.get<boolean>('enableWebSearch', false);
+          const newWebSearchEndpoint = newCfg.get<string>('webSearchEndpoint', '');
+          const newWebSearchApiKey = newCfg.get<string>('webSearchApiKey', '');
+
+          if (newEnableWebSearch) {
+            if (newWebSearchEndpoint) {
+              const webSearchService = new HttpWebSearchService(newWebSearchEndpoint, newWebSearchApiKey || undefined);
+              contextBuilderCore.setWebSearchService(webSearchService);
+              output.appendLine(`[联网搜索] 已更新 HTTP 搜索服务: ${newWebSearchEndpoint}`);
+            } else {
+              const webSearchService = new DuckDuckGoWebSearchService();
+              contextBuilderCore.setWebSearchService(webSearchService);
+              output.appendLine('[联网搜索] 已更新 DuckDuckGo 搜索服务');
+            }
+          } else {
+            contextBuilderCore.setWebSearchService(undefined);
+            output.appendLine('[联网搜索] 已禁用联网搜索');
+          }
+        }
 
         if (
           e.affectsConfiguration('localDeepseekCoder.enableIndex') ||

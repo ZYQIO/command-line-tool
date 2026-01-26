@@ -42,7 +42,9 @@ const postProcessor_1 = require("./core/postProcessor");
 const completionEngine_1 = require("./core/completionEngine");
 const embeddingServiceCore_1 = require("./core/indexer/embeddingServiceCore");
 const indexerCore_1 = require("./core/indexer/indexerCore");
+const webSearchService_1 = require("./core/webSearchService");
 function parseArgs(argv) {
+    // 返回类型明确为 string | null，避免类型推断问题
     const rest = argv.slice(2);
     const cmd = rest[0] && !rest[0].startsWith('-') ? rest[0] : null;
     const tokens = cmd ? rest.slice(1) : rest;
@@ -71,17 +73,21 @@ function usage() {
         'ai-local (Core/CLI)',
         '',
         'Commands:',
-        '  complete --file <path> --line <n> --col <n> [--endpoint <url>] [--model <name>] [--maxTokens <n>] [--timeoutMs <n>]',
+        '  complete --file <path> --line <n> --col <n> [--endpoint <url>] [--model <name>] [--maxTokens <n>] [--timeoutMs <n>] [--web] [--webSearchEndpoint <url>] [--webSearchApiKey <key>]',
         '  index --root <dir> [--endpoint <url>] [--embedModel <name>]',
         '  reindex --root <dir> [--endpoint <url>] [--embedModel <name>]',
         '  search "<query>" --root <dir> [--topk <n>] [--endpoint <url>] [--embedModel <name>]',
-        '  chat --root <dir> [--endpoint <url>] [--model <name>] [--embedModel <name>] [--timeoutMs <n>] [--embedTimeoutMs <n>] [--stream] [--topk <n>] [--maxSnippetChars <n>] [--historyTurns <n>]',
+        '  web-search "<query>" [--endpoint <url>] [--apiKey <key>] [--topk <n>] [--timeoutMs <n>]',
+        '  chat --root <dir> [--endpoint <url>] [--model <name>] [--embedModel <name>] [--timeoutMs <n>] [--embedTimeoutMs <n>] [--stream] [--topk <n>] [--maxSnippetChars <n>] [--historyTurns <n>] [--webSearchEndpoint <url>] [--webSearchApiKey <key>]',
         '',
         'Examples:',
         '  ai-local complete --file src/extension.ts --line 10 --col 5',
+        '  ai-local complete --file src/extension.ts --line 10 --col 5 --web',
         '  ai-local index --root .',
         '  ai-local search "how do we build index" --root . --topk 5',
-        '  ai-local chat --root .'
+        '  ai-local web-search "TypeScript async await best practices" --topk 5',
+        '  ai-local chat --root .',
+        '  ai-local chat --root . (然后在对话中输入: @web TypeScript async await best practices)'
     ].join('\n');
 }
 function getNumber(args, key, fallback) {
@@ -164,20 +170,74 @@ async function main() {
             contextBuilder,
             postProcessor
         });
+        // 检查是否启用联网搜索（通过 --web 参数）
+        const enableWebSearch = Boolean(args.web);
+        const webSearchEndpoint = getString(args, 'webSearchEndpoint', '');
+        const webSearchApiKey = getString(args, 'webSearchApiKey', '');
+        const webSearchTopK = getNumber(args, 'webSearchTopK', 3);
+        const webSearchTimeoutMs = getNumber(args, 'webSearchTimeoutMs', 5000);
+        // 如果启用联网搜索，初始化搜索服务
+        if (enableWebSearch) {
+            const { DuckDuckGoWebSearchService, HttpWebSearchService } = await Promise.resolve().then(() => __importStar(require('./core/webSearchService')));
+            if (webSearchEndpoint) {
+                const webSearchService = new HttpWebSearchService(webSearchEndpoint, webSearchApiKey || undefined);
+                contextBuilder.setWebSearchService(webSearchService);
+                process.stderr.write(`[complete] 启用联网搜索 (HTTP: ${webSearchEndpoint})\n`);
+            }
+            else {
+                const webSearchService = new DuckDuckGoWebSearchService();
+                contextBuilder.setWebSearchService(webSearchService);
+                process.stderr.write('[complete] 启用联网搜索 (DuckDuckGo)\n');
+            }
+        }
         const config = {
             endpoint,
             model,
             maxTokens: getNumber(args, 'maxTokens', 160),
             timeoutMs: getNumber(args, 'timeoutMs', 15000),
             maxConcurrent: getNumber(args, 'maxConcurrent', 1),
-            enableIndex: false
+            enableIndex: false,
+            enableWebSearch,
+            webSearchEndpoint,
+            webSearchApiKey,
+            webSearchTopK,
+            webSearchTimeoutMs
         };
         const res = await engine.complete({
             doc: { uri: path.resolve(file), languageId: 'typescript', text },
             cursor: { line, character: col },
-            config
+            config,
+            options: {
+                includeWebContext: enableWebSearch
+            }
         });
         process.stdout.write((res.insertText ?? '') + '\n');
+        return;
+    }
+    if (cmd === 'web-search') {
+        const query = positionals.join(' ').trim();
+        if (!query) {
+            throw new Error('web-search 需要 query，例如：ai-local web-search "TypeScript async await"');
+        }
+        const topK = getNumber(args, 'topk', 5);
+        const timeoutMs = getNumber(args, 'timeoutMs', 5000);
+        const searchEndpoint = getString(args, 'endpoint', '');
+        const apiKey = getString(args, 'apiKey', '');
+        let searchService;
+        if (searchEndpoint) {
+            searchService = new webSearchService_1.HttpWebSearchService(searchEndpoint, apiKey || undefined);
+            process.stderr.write(`[web-search] 使用 HTTP 搜索服务: ${searchEndpoint}\n`);
+        }
+        else {
+            searchService = new webSearchService_1.DuckDuckGoWebSearchService();
+            process.stderr.write('[web-search] 使用 DuckDuckGo 搜索\n');
+        }
+        process.stderr.write(`[web-search] 搜索: "${query}" (topK=${topK}, timeout=${timeoutMs}ms)\n`);
+        const startTime = Date.now();
+        const results = await searchService.search(query, topK, timeoutMs);
+        const duration = Date.now() - startTime;
+        process.stderr.write(`[web-search] 完成，耗时: ${duration}ms，结果数: ${results.length}\n`);
+        process.stdout.write(JSON.stringify(results, null, 2) + '\n');
         return;
     }
     if (cmd === 'index' || cmd === 'reindex' || cmd === 'search' || cmd === 'chat') {
@@ -222,6 +282,24 @@ async function main() {
                 output: process.stdout
             });
             const history = [];
+            // 初始化联网搜索服务（如果可用）
+            const webSearchEndpoint = getString(args, 'webSearchEndpoint', '');
+            const webSearchApiKey = getString(args, 'webSearchApiKey', '');
+            const webSearchTopK = getNumber(args, 'webSearchTopK', 3);
+            const webSearchTimeoutMs = getNumber(args, 'webSearchTimeoutMs', 5000);
+            let webSearchService = null;
+            const initWebSearch = async () => {
+                if (webSearchService)
+                    return webSearchService;
+                const { DuckDuckGoWebSearchService, HttpWebSearchService } = await Promise.resolve().then(() => __importStar(require('./core/webSearchService')));
+                if (webSearchEndpoint) {
+                    webSearchService = new HttpWebSearchService(webSearchEndpoint, webSearchApiKey || undefined);
+                }
+                else {
+                    webSearchService = new DuckDuckGoWebSearchService();
+                }
+                return webSearchService;
+            };
             const ask = () => {
                 rl.question('you> ', async (line) => {
                     const content = line.trim();
@@ -232,13 +310,35 @@ async function main() {
                         rl.close();
                         return;
                     }
-                    history.push({ role: 'user', content });
+                    // 检测 @web 指令
+                    const useWebSearch = content.includes('@web');
+                    const queryContent = useWebSearch ? content.replace(/@web\s*/g, '').trim() : content;
+                    if (useWebSearch && !queryContent) {
+                        process.stderr.write('[chat] @web 指令需要提供查询内容\n');
+                        return ask();
+                    }
+                    history.push({ role: 'user', content: queryContent });
                     // 语义检索项目代码
                     const topK = getNumber(args, 'topk', 1); // 默认只取 1 个最相关的代码片段，提升速度
                     const t0 = Date.now();
                     process.stderr.write(`[chat] searching topK=${topK} ...\n`);
-                    const snippets = await indexer.search(content, topK);
+                    const snippets = await indexer.search(queryContent, topK);
                     process.stderr.write(`[chat] search done in ${Date.now() - t0}ms (hits=${snippets.length})\n`);
+                    // 如果使用 @web，执行联网搜索
+                    let webResults = [];
+                    if (useWebSearch) {
+                        try {
+                            const searchService = await initWebSearch();
+                            process.stderr.write(`[chat] @web 联网搜索: "${queryContent}" ...\n`);
+                            const webT0 = Date.now();
+                            webResults = await searchService.search(queryContent, webSearchTopK, webSearchTimeoutMs);
+                            process.stderr.write(`[chat] @web 搜索完成，耗时: ${Date.now() - webT0}ms，结果数: ${webResults.length}\n`);
+                        }
+                        catch (e) {
+                            const msg = e instanceof Error ? e.message : String(e);
+                            process.stderr.write(`[chat] @web 搜索失败: ${msg}\n`);
+                        }
+                    }
                     const snippetBlocks = snippets.map((r) => {
                         const rel = path.relative(absRoot, r.chunk.file);
                         const clipped = r.chunk.content.length > maxSnippetChars
@@ -246,16 +346,31 @@ async function main() {
                             : r.chunk.content;
                         return `// From ${rel}:${r.chunk.startLine}\n${clipped}`;
                     });
+                    // 格式化联网搜索结果
+                    const webBlocks = webResults.map((r, i) => {
+                        const snippet = r.snippet || '';
+                        const content = r.content || '';
+                        const text = content.length > 0 ? content.slice(0, 400) : snippet.slice(0, 400);
+                        return `[${i + 1}] ${r.title}\nURL: ${r.url}\nContent: ${text}`;
+                    });
                     const recent = history.slice(-Math.max(2, historyTurns * 2)); // N 轮对话（user+assistant）
                     const convo = recent
                         .map((t) => `${t.role === 'user' ? 'User' : 'Assistant'}: ${t.content}`)
                         .join('\n');
+                    // 构建 prompt，根据是否有联网搜索结果调整角色说明
+                    const roleDescription = webResults.length > 0
+                        ? 'You are a helpful assistant. You can answer questions using the web search results provided below. Answer in the same language as the user.'
+                        : 'You are a coding assistant. Answer in the same language as the user.';
                     // 精简 prompt，减少 token 数
                     const systemPrompt = [
-                        'You are a coding assistant. Answer in the same language as the user.',
+                        roleDescription,
                         '',
-                        snippetBlocks.length > 0 ? `Code context:\n${snippetBlocks.join('\n\n')}` : '',
-                        convo ? `Recent:\n${convo}` : '',
+                        snippetBlocks.length > 0 ? `Code context from project:\n${snippetBlocks.join('\n\n')}` : '',
+                        webBlocks.length > 0 ? `Web search results (use these to answer the user's question):\n${webBlocks.join('\n\n')}` : '',
+                        convo ? `Recent conversation:\n${convo}` : '',
+                        'User question:',
+                        queryContent,
+                        '',
                         'Assistant:'
                     ].filter(Boolean).join('\n');
                     try {

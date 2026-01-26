@@ -206,6 +206,11 @@ export class CompletionProvider {
       const indexCandidateLimit = cfg.get<number>('indexCandidateLimit', 2000);
       const indexPrefixLength = cfg.get<number>('indexPrefixLength', 8);
       const maxIndexFileSizeKB = cfg.get<number>('maxIndexFileSizeKB', 500);
+      const enableWebSearch = cfg.get<boolean>('enableWebSearch', false);
+      const webSearchEndpoint = cfg.get<string>('webSearchEndpoint', '');
+      const webSearchApiKey = cfg.get<string>('webSearchApiKey', '');
+      const webSearchTopK = cfg.get<number>('webSearchTopK', 3);
+      const webSearchTimeoutMs = cfg.get<number>('webSearchTimeoutMs', 5000);
 
       const config: CompletionConfig = {
         endpoint,
@@ -216,7 +221,12 @@ export class CompletionProvider {
         enableIndex,
         indexCandidateLimit,
         indexPrefixLength,
-        maxIndexFileSizeKB
+        maxIndexFileSizeKB,
+        enableWebSearch,
+        webSearchEndpoint,
+        webSearchApiKey,
+        webSearchTopK,
+        webSearchTimeoutMs
       };
 
       // 同步并发设置到 Core 客户端
@@ -249,7 +259,8 @@ export class CompletionProvider {
         options: {
           useStreaming: options.useStreaming,
           includeRecentEdits: options.includeRecentEdits,
-          includeSemanticContext: options.includeSemanticContext ?? enableIndex
+          includeSemanticContext: options.includeSemanticContext ?? enableIndex,
+          includeWebContext: enableWebSearch
         }
       });
       

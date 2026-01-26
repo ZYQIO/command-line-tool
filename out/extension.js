@@ -122,14 +122,33 @@ async function activate(context) {
     const candidateLimit = cfg.get('indexCandidateLimit', 2000);
     const prefixLength = cfg.get('indexPrefixLength', 8);
     const maxFileSizeKB = cfg.get('maxIndexFileSizeKB', 500);
+    const enableWebSearch = cfg.get('enableWebSearch', false);
+    const webSearchEndpoint = cfg.get('webSearchEndpoint', '');
+    const webSearchApiKey = cfg.get('webSearchApiKey', '');
     // 初始化 Core 客户端和组件
     const { OllamaClientCore } = await Promise.resolve().then(() => __importStar(require('./core/ollamaClientCore')));
     const { ContextBuilderCore } = await Promise.resolve().then(() => __importStar(require('./core/contextBuilderCore')));
     const { PostProcessor } = await Promise.resolve().then(() => __importStar(require('./core/postProcessor')));
     const { CompletionEngine } = await Promise.resolve().then(() => __importStar(require('./core/completionEngine')));
+    const { DuckDuckGoWebSearchService, HttpWebSearchService } = await Promise.resolve().then(() => __importStar(require('./core/webSearchService')));
     const clientCore = new OllamaClientCore(endpoint, maxConcurrent);
     const contextBuilderCore = new ContextBuilderCore();
     const postProcessor = new PostProcessor();
+    // 初始化联网搜索服务
+    if (enableWebSearch) {
+        if (webSearchEndpoint) {
+            // 使用 HTTP 服务（如 Skill）
+            const webSearchService = new HttpWebSearchService(webSearchEndpoint, webSearchApiKey || undefined);
+            contextBuilderCore.setWebSearchService(webSearchService);
+            output.appendLine(`[联网搜索] 已启用 HTTP 搜索服务: ${webSearchEndpoint}`);
+        }
+        else {
+            // 使用 DuckDuckGo（默认）
+            const webSearchService = new DuckDuckGoWebSearchService();
+            contextBuilderCore.setWebSearchService(webSearchService);
+            output.appendLine('[联网搜索] 已启用 DuckDuckGo 搜索服务');
+        }
+    }
     const engine = new CompletionEngine({
         client: clientCore,
         contextBuilder: contextBuilderCore,
@@ -366,6 +385,30 @@ async function activate(context) {
             const newMaxConcurrent = newCfg.get('maxConcurrent', 1);
             clientCore.setMaxConcurrent(newMaxConcurrent);
             output.appendLine(`[配置] 最大并发数已更新: ${newMaxConcurrent}`);
+            // 处理联网搜索配置变更
+            if (e.affectsConfiguration('localDeepseekCoder.enableWebSearch') ||
+                e.affectsConfiguration('localDeepseekCoder.webSearchEndpoint') ||
+                e.affectsConfiguration('localDeepseekCoder.webSearchApiKey')) {
+                const newEnableWebSearch = newCfg.get('enableWebSearch', false);
+                const newWebSearchEndpoint = newCfg.get('webSearchEndpoint', '');
+                const newWebSearchApiKey = newCfg.get('webSearchApiKey', '');
+                if (newEnableWebSearch) {
+                    if (newWebSearchEndpoint) {
+                        const webSearchService = new HttpWebSearchService(newWebSearchEndpoint, newWebSearchApiKey || undefined);
+                        contextBuilderCore.setWebSearchService(webSearchService);
+                        output.appendLine(`[联网搜索] 已更新 HTTP 搜索服务: ${newWebSearchEndpoint}`);
+                    }
+                    else {
+                        const webSearchService = new DuckDuckGoWebSearchService();
+                        contextBuilderCore.setWebSearchService(webSearchService);
+                        output.appendLine('[联网搜索] 已更新 DuckDuckGo 搜索服务');
+                    }
+                }
+                else {
+                    contextBuilderCore.setWebSearchService(undefined);
+                    output.appendLine('[联网搜索] 已禁用联网搜索');
+                }
+            }
             if (e.affectsConfiguration('localDeepseekCoder.enableIndex') ||
                 e.affectsConfiguration('localDeepseekCoder.embedModel') ||
                 e.affectsConfiguration('localDeepseekCoder.indexCandidateLimit') ||

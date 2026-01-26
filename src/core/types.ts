@@ -20,12 +20,18 @@ export type CompletionConfig = {
   indexCandidateLimit?: number;
   indexPrefixLength?: number;
   maxIndexFileSizeKB?: number;
+  enableWebSearch?: boolean;
+  webSearchEndpoint?: string;
+  webSearchApiKey?: string;
+  webSearchTopK?: number;
+  webSearchTimeoutMs?: number;
 };
 
 export type CompletionRequestOptions = {
   useStreaming?: boolean;
   includeSemanticContext?: boolean;
   includeRecentEdits?: boolean;
+  includeWebContext?: boolean;
 };
 
 export type CompletionRequest = {

@@ -188,6 +188,11 @@ class CompletionProvider {
             const indexCandidateLimit = cfg.get('indexCandidateLimit', 2000);
             const indexPrefixLength = cfg.get('indexPrefixLength', 8);
             const maxIndexFileSizeKB = cfg.get('maxIndexFileSizeKB', 500);
+            const enableWebSearch = cfg.get('enableWebSearch', false);
+            const webSearchEndpoint = cfg.get('webSearchEndpoint', '');
+            const webSearchApiKey = cfg.get('webSearchApiKey', '');
+            const webSearchTopK = cfg.get('webSearchTopK', 3);
+            const webSearchTimeoutMs = cfg.get('webSearchTimeoutMs', 5000);
             const config = {
                 endpoint,
                 model,
@@ -197,7 +202,12 @@ class CompletionProvider {
                 enableIndex,
                 indexCandidateLimit,
                 indexPrefixLength,
-                maxIndexFileSizeKB
+                maxIndexFileSizeKB,
+                enableWebSearch,
+                webSearchEndpoint,
+                webSearchApiKey,
+                webSearchTopK,
+                webSearchTimeoutMs
             };
             // 同步并发设置到 Core 客户端
             this.clientCore.setMaxConcurrent(maxConcurrent);
@@ -224,7 +234,8 @@ class CompletionProvider {
                 options: {
                     useStreaming: options.useStreaming,
                     includeRecentEdits: options.includeRecentEdits,
-                    includeSemanticContext: options.includeSemanticContext ?? enableIndex
+                    includeSemanticContext: options.includeSemanticContext ?? enableIndex,
+                    includeWebContext: enableWebSearch
                 }
             });
             const duration = Date.now() - startTime;

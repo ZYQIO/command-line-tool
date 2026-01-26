@@ -124,6 +124,35 @@
           "type": "boolean",
           "default": true,
           "description": "当 IntelliSense/其它扩展的建议列表（suggest widget）打开时，仍强制展示本插件的 inline 补全（会自动关闭建议列表以显示 ghost text）。"
+        },
+        "localDeepseekCoder.enableWebSearch": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否启用联网搜索功能。启用后，当本地语义索引结果不足时，会自动从网络搜索相关代码示例和文档，提升补全质量。"
+        },
+        "localDeepseekCoder.webSearchEndpoint": {
+          "type": "string",
+          "default": "",
+          "description": "联网搜索服务端点（可选）。如果为空，使用 DuckDuckGo 搜索；如果提供，使用 HTTP 服务（如 Skill）。"
+        },
+        "localDeepseekCoder.webSearchApiKey": {
+          "type": "string",
+          "default": "",
+          "description": "联网搜索服务的 API Key（如果服务需要认证）。"
+        },
+        "localDeepseekCoder.webSearchTopK": {
+          "type": "number",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 10,
+          "description": "联网搜索结果数量。建议设置为 2-5，过多可能影响性能。"
+        },
+        "localDeepseekCoder.webSearchTimeoutMs": {
+          "type": "number",
+          "default": 5000,
+          "minimum": 1000,
+          "maximum": 30000,
+          "description": "联网搜索超时时间（毫秒）。建议设置为 5000（5秒），避免阻塞补全流程。"
         }
       }
     },

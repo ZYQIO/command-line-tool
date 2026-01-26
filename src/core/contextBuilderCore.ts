@@ -23,6 +23,8 @@ export type ContextOptions = {
   includeRecentEdits?: boolean;
   includeSemanticContext?: boolean;
   semanticTopK?: number;
+  includeWebContext?: boolean;
+  webSearchTopK?: number;
 };
 
 export type BuiltContext = {
@@ -32,7 +34,15 @@ export type BuiltContext = {
   languageHint: string;
   recentEdits: EditHistory[];
   semanticSnippets: CodeSnippet[];
+  webSearchResults: WebSearchResult[];
   prompt: string;
+};
+
+export type WebSearchResult = {
+  title: string;
+  url: string;
+  snippet: string;
+  content?: string;
 };
 
 export type SemanticIndexer = {
@@ -40,6 +50,10 @@ export type SemanticIndexer = {
     query: string,
     topK: number
   ) => Promise<Array<{ chunk: { file: string; content: string; startLine: number; endLine: number }; score: number }>>;
+};
+
+export type WebSearchService = {
+  search: (query: string, topK: number, timeoutMs?: number) => Promise<WebSearchResult[]>;
 };
 
 /**
@@ -50,6 +64,7 @@ export class ContextBuilderCore {
   private editHistory: EditHistory[] = [];
   private readonly maxEditHistory = 10;
   private indexer?: SemanticIndexer;
+  private webSearchService?: WebSearchService;
 
   /**
    * 供上层记录编辑历史（VS Code、CLI 各自实现策略）
@@ -76,7 +91,9 @@ export class ContextBuilderCore {
       maxSuffixChars = 120,
       includeRecentEdits = false,
       includeSemanticContext = false,
-      semanticTopK = 3
+      semanticTopK = 3,
+      includeWebContext = false,
+      webSearchTopK = 3
     } = options;
 
     const allLines = document.text.split('\n');
@@ -115,12 +132,18 @@ export class ContextBuilderCore {
       ? await this.collectSemanticContext(prefix, language, semanticTopK)
       : [];
 
+    // 联网搜索：如果启用且本地语义结果不足，则补充网络搜索结果
+    const webSearchResults = includeWebContext && this.webSearchService
+      ? await this.collectWebContext(prefix, language, webSearchTopK, semanticSnippets.length)
+      : [];
+
     const prompt = this.buildPrompt({
       prefix,
       suffix,
       languageHint,
       recentEdits,
-      semanticSnippets
+      semanticSnippets,
+      webSearchResults
     });
 
     return {
@@ -130,6 +153,7 @@ export class ContextBuilderCore {
       languageHint,
       recentEdits,
       semanticSnippets,
+      webSearchResults,
       prompt
     };
   }
@@ -139,6 +163,13 @@ export class ContextBuilderCore {
    */
   setIndexer(indexer: SemanticIndexer | undefined) {
     this.indexer = indexer;
+  }
+
+  /**
+   * 设置联网搜索服务
+   */
+  setWebSearchService(service: WebSearchService | undefined) {
+    this.webSearchService = service;
   }
 
   /**
@@ -215,6 +246,79 @@ export class ContextBuilderCore {
   }
 
   /**
+   * 收集联网搜索上下文
+   * @param prefix 光标前的代码
+   * @param language 编程语言
+   * @param topK 返回结果数量
+   * @param localResultCount 本地语义搜索结果数量（如果本地结果充足，可能跳过联网搜索）
+   */
+  private async collectWebContext(
+    prefix: string,
+    language: string,
+    topK: number,
+    localResultCount: number
+  ): Promise<WebSearchResult[]> {
+    if (!this.webSearchService) {
+      return [];
+    }
+
+    // 如果本地语义结果充足（>= 2），可能不需要联网搜索
+    // 但这里仍然执行，让用户可以选择是否使用
+    if (localResultCount >= 3) {
+      // 可选：跳过联网搜索以提升性能
+      // return [];
+    }
+
+    try {
+      // 从 prefix 中提取搜索关键词
+      const searchQuery = this.extractSearchQuery(prefix, language);
+      if (!searchQuery || searchQuery.length < 3) {
+        return [];
+      }
+
+      // 执行联网搜索（带超时保护）
+      const results = await this.webSearchService.search(searchQuery, topK, 5000);
+      return results;
+    } catch (error) {
+      // 联网搜索失败不影响补全流程
+      console.debug('[ContextBuilder] Web search failed:', error);
+      return [];
+    }
+  }
+
+  /**
+   * 从代码前缀中提取搜索关键词
+   */
+  private extractSearchQuery(prefix: string, language: string): string {
+    // 提取最后几行代码
+    const lines = prefix.split('\n').slice(-5);
+    const lastLines = lines.join(' ').trim();
+
+    // 提取可能的库名、API 名、函数名等
+    // 简单策略：提取标识符和关键词
+    const identifiers = lastLines.match(/\b[a-zA-Z_][a-zA-Z0-9_.]*\b/g) || [];
+    
+    // 过滤常见关键词
+    const commonKeywords = new Set([
+      'const', 'let', 'var', 'function', 'async', 'await', 'return', 'if', 'else',
+      'import', 'from', 'export', 'class', 'interface', 'type', 'interface'
+    ]);
+
+    const filtered = identifiers
+      .filter(id => !commonKeywords.has(id))
+      .filter(id => id.length > 2)
+      .slice(-3); // 取最后 3 个标识符
+
+    if (filtered.length === 0) {
+      return '';
+    }
+
+    // 组合搜索查询：语言 + 关键词
+    const query = `${language} ${filtered.join(' ')}`;
+    return query;
+  }
+
+  /**
    * 构建补全提示
    */
   private buildPrompt(params: {
@@ -223,8 +327,9 @@ export class ContextBuilderCore {
     languageHint: string;
     recentEdits: EditHistory[];
     semanticSnippets: CodeSnippet[];
+    webSearchResults: WebSearchResult[];
   }): string {
-    const { prefix, suffix, languageHint, recentEdits, semanticSnippets } = params;
+    const { prefix, suffix, languageHint, recentEdits, semanticSnippets, webSearchResults } = params;
 
     const promptLines = [
       'You are a TypeScript/Vue CODE COMPLETION engine.',
@@ -242,6 +347,18 @@ export class ContextBuilderCore {
       for (const snippet of semanticSnippets.slice(0, 3)) {
         promptLines.push(`// From ${snippet.file}:${snippet.startLine}`);
         promptLines.push(snippet.content.slice(0, 200));
+      }
+      promptLines.push('');
+    }
+
+    if (webSearchResults.length > 0) {
+      promptLines.push('', 'Relevant information from web:');
+      for (const result of webSearchResults.slice(0, 2)) {
+        promptLines.push(`// ${result.title} (${result.url})`);
+        promptLines.push(`// ${result.snippet.slice(0, 150)}`);
+        if (result.content) {
+          promptLines.push(`// ${result.content.slice(0, 200)}`);
+        }
       }
       promptLines.push('');
     }
